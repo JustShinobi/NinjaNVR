@@ -9,7 +9,7 @@ RUN bun run typecheck && bun run test && bun run build \
     && find /src/web/dist -type d -exec chmod 0755 {} + \
     && find /src/web/dist -type f -exec chmod 0644 {} +
 
-FROM rust:1-trixie@sha256:223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8 AS builder
+FROM rust:1-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS builder
 
 WORKDIR /src
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
