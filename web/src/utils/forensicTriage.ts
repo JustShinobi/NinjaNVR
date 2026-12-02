@@ -106,8 +106,11 @@ export function normalizeFaceProfileName(raw: string): string {
   return cleaned;
 }
 
-/** Events sent per `POST /api/faces/{name}/enroll_batch` request (server cap: 100). */
-export const FACE_BATCH_CHUNK_SIZE = 25;
+/**
+ * Events sent per `POST /api/faces/{name}/enroll_batch` request (server cap: 100). Kept small so
+ * progress and cancellation stay responsive between requests.
+ */
+export const FACE_BATCH_CHUNK_SIZE = 10;
 
 /** Splits batch items into request-sized chunks, preserving order. */
 export function chunkFaceBatchItems<T>(items: ReadonlyArray<T>, size: number): T[][] {
@@ -121,6 +124,7 @@ export function chunkFaceBatchItems<T>(items: ReadonlyArray<T>, size: number): T
 
 export interface FaceBatchEnrollSummary {
   assignedEventIds: string[];
+  enrolledEventIds: string[];
   backfilledEvents: number;
   sampleCount: number;
 }
@@ -132,17 +136,17 @@ export interface FaceBatchEnrollSummary {
 export function parseFaceBatchEnrollResponse(payload: unknown): FaceBatchEnrollSummary {
   const record =
     payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
-  const rawAssigned = Array.isArray(record.assigned_event_ids)
-    ? record.assigned_event_ids
-    : [];
+  const toIds = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      : [];
   const toCount = (value: unknown): number => {
     const n = Number(value ?? 0);
     return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
   };
   return {
-    assignedEventIds: rawAssigned.filter(
-      (id): id is string => typeof id === "string" && id.trim().length > 0
-    ),
+    assignedEventIds: toIds(record.assigned_event_ids),
+    enrolledEventIds: toIds(record.enrolled_event_ids),
     backfilledEvents: toCount(record.backfilled_events),
     sampleCount: toCount(record.sample_count),
   };
@@ -1472,12 +1476,37 @@ export function createForensicTriageController(
       }
     };
 
+    // Returns the parsed summary, or null when the request failed or was refused.
+    const postEnrollBatch = async (
+      eventIds: ReadonlyArray<string>,
+      backfillEvents: boolean
+    ): Promise<FaceBatchEnrollSummary | null> => {
+      const res = await fetchFn(
+        `/api/faces/${encodeURIComponent(cleanName)}/enroll_batch`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({
+            event_ids: eventIds,
+            backfill_events: backfillEvents,
+          }),
+        }
+      ).catch(() => null);
+      if (!res?.ok) return null;
+      return parseFaceBatchEnrollResponse(await res.json().catch(() => null));
+    };
+
     options.onProgress?.({ active: true, completed: 0, total, name: cleanName });
 
     try {
       const chunks = enrollInGallery
         ? chunkFaceBatchItems(normalizedItems, FACE_BATCH_CHUNK_SIZE)
         : normalizedItems.map((item) => [item]);
+      // The server backfills only when the request carrying backfill_events enrolls a sample,
+      // so track whether that happened and the last enrolled event to retry it on.
+      let lastEnrolledEventId: string | null = null;
+      let backfillRan = false;
       for (let c = 0; c < chunks.length; c += 1) {
         if (options.isCancelled?.()) break;
         const chunk = chunks[c];
@@ -1487,24 +1516,18 @@ export function createForensicTriageController(
         }
 
         if (withEvent.length > 0 && enrollInGallery) {
-          const eventIds = Array.from(new Set(withEvent.map(primaryOf)));
-          const res = await fetchFn(
-            `/api/faces/${encodeURIComponent(cleanName)}/enroll_batch`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              credentials: "include",
-              body: JSON.stringify({
-                event_ids: eventIds,
-                backfill_events: c === chunks.length - 1,
-              }),
-            }
-          ).catch(() => null);
-          if (res?.ok) {
-            const summary = parseFaceBatchEnrollResponse(
-              await res.json().catch(() => null)
-            );
+          const isFinalChunk = c === chunks.length - 1;
+          const summary = await postEnrollBatch(
+            Array.from(new Set(withEvent.map(primaryOf))),
+            isFinalChunk
+          );
+          if (summary) {
             totalBackfilled += summary.backfilledEvents;
+            if (summary.enrolledEventIds.length > 0) {
+              lastEnrolledEventId =
+                summary.enrolledEventIds[summary.enrolledEventIds.length - 1];
+              if (isFinalChunk) backfillRan = true;
+            }
             const assigned = new Set(summary.assignedEventIds);
             for (const item of withEvent) {
               if (assigned.has(primaryOf(item))) {
@@ -1524,6 +1547,13 @@ export function createForensicTriageController(
         if (!options.isCancelled?.()) {
           options.onProgress?.({ active: true, completed, total, name: cleanName });
         }
+      }
+
+      // Safety net: earlier chunks enrolled samples but the final chunk failed, fell back, or
+      // enrolled nothing. Re-enroll the last enrolled event (idempotent) to run the backfill once.
+      if (lastEnrolledEventId && !backfillRan && !options.isCancelled?.()) {
+        const summary = await postEnrollBatch([lastEnrolledEventId], true);
+        if (summary) totalBackfilled += summary.backfilledEvents;
       }
 
       return {

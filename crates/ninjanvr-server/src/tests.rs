@@ -3691,7 +3691,13 @@ async fn face_recognition_gallery_and_sub_label_http_endpoints_work_end_to_end()
         assert_eq!(batch_json["duplicates_dropped"], 1);
         assert_eq!(batch_json["assigned_event_ids"], json!(["ev_person_bruno"]));
         assert_eq!(batch_json["missing_event_ids"], json!(["ev_missing_batch"]));
-        assert_eq!(batch_json["sample_count"], 2);
+        // ev_person_bruno has no stored snapshot/thumbnail: it is labelled, but no placeholder
+        // sample is enrolled into the gallery.
+        assert_eq!(
+            batch_json["labeled_only_event_ids"],
+            json!(["ev_person_bruno"])
+        );
+        assert_eq!(batch_json["sample_count"], 1);
         if let Some(ref prev) = first_batch {
             assert_eq!(&batch_json, prev, "replayed batch must be idempotent");
         }
@@ -16071,6 +16077,11 @@ cameras:
         ("POST", "/api/profile", r#"{"profile":"disarmed"}"#),
         ("POST", "/api/front_door/state", r#"{"record":false}"#),
         ("POST", "/api/front_door/ptz/stop", r#"{}"#),
+        (
+            "POST",
+            "/api/faces/Alice/enroll_batch",
+            r#"{"event_ids":["ev_r14_fd"]}"#,
+        ),
     ] {
         let r_csrf = auth_app
             .clone()

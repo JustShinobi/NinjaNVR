@@ -28,8 +28,10 @@ use crate::is_safe_id;
 
 /// Maximum number of event ids accepted by one batch assignment request.
 pub const MAX_FACE_BATCH_ITEMS: usize = 100;
-/// Maximum length of a single event id accepted by face enrollment endpoints.
-pub const MAX_FACE_EVENT_ID_LEN: usize = 128;
+/// Maximum length of a single event id accepted by face enrollment endpoints. Matches the
+/// 64-character sample file stem used by the gallery, so two distinct ids can never be truncated
+/// onto the same `<event_id>.jpg` sample.
+pub const MAX_FACE_EVENT_ID_LEN: usize = 64;
 
 /// Validation failure for face enrollment / assignment input. Every variant maps to HTTP 400.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,11 +120,12 @@ pub struct FaceBatchPlan {
 pub enum FaceBatchItemStatus {
     /// Sample enrolled into the gallery and sub-label assigned.
     Enrolled,
-    /// Sample could not be enrolled (e.g. unreadable crop) but the sub-label was assigned.
+    /// Sub-label assigned, but no sample was enrolled (no stored snapshot/thumbnail, or the
+    /// gallery refused the image).
     LabeledOnly,
     /// Event does not exist; nothing was changed.
     MissingEvent,
-    /// Event exists but persisting the sub-label failed.
+    /// Event exists but persisting the sub-label failed; no sample was enrolled.
     Failed,
 }
 

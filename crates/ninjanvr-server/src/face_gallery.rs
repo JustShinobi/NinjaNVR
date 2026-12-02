@@ -211,15 +211,29 @@ pub fn remove_face_profile_from_clips_mirror(media_dir: &Path, profile_name: &st
     }
 }
 
-/// Loads and privacy-redacts the 112x112 face sample bytes for `event_id` using `db` and `media_dir`.
+/// Loads and privacy-redacts the 112x112 face sample bytes for `event_id` using `db` and `media_dir`,
+/// falling back to a deterministic `event-face-sample:<id>` placeholder when the event has no
+/// stored snapshot or thumbnail.
 pub fn load_event_face_sample_bytes_from_db_sync(
     db: &NinjaDatabase,
     media_dir: &Path,
     privacy_policies: &BTreeMap<String, PrivacyMaskPolicy>,
     event_id: &str,
 ) -> Vec<u8> {
+    load_event_face_image_from_db_sync(db, media_dir, privacy_policies, event_id)
+        .unwrap_or_else(|| format!("event-face-sample:{event_id}").into_bytes())
+}
+
+/// Loads the privacy-redacted face crop (or redacted full image when no crop box resolves) for
+/// `event_id`, or `None` when the event has no stored snapshot or thumbnail to enroll from.
+pub fn load_event_face_image_from_db_sync(
+    db: &NinjaDatabase,
+    media_dir: &Path,
+    privacy_policies: &BTreeMap<String, PrivacyMaskPolicy>,
+    event_id: &str,
+) -> Option<Vec<u8>> {
     if !is_safe_id(event_id) {
-        return format!("event-face-sample:{event_id}").into_bytes();
+        return None;
     }
     let clips_dir = media_dir.join("clips");
     if let Ok(Some(ev)) = db.get_event(event_id) {
@@ -249,10 +263,7 @@ pub fn load_event_face_sample_bytes_from_db_sync(
                         }
                         None => bytes,
                     };
-                    if let Some(cropped) = crop_event_face_square_from_bytes(&ev, &out) {
-                        return cropped;
-                    }
-                    return out;
+                    return Some(crop_event_face_square_from_bytes(&ev, &out).unwrap_or(out));
                 }
             }
         }
@@ -266,13 +277,10 @@ pub fn load_event_face_sample_bytes_from_db_sync(
                 }
                 None => decoded,
             };
-            if let Some(cropped) = crop_event_face_square_from_bytes(&ev, &out) {
-                return cropped;
-            }
-            return out;
+            return Some(crop_event_face_square_from_bytes(&ev, &out).unwrap_or(out));
         }
     }
-    format!("event-face-sample:{event_id}").into_bytes()
+    None
 }
 
 /// Synchronously loads and privacy-redacts the 112x112 face sample bytes for `event_id`.
@@ -397,24 +405,22 @@ impl FaceIdentityCatalog {
         media_dir: &Path,
         name: &str,
     ) -> String {
+        self.resolve_profile(detector, media_dir, name).0
+    }
+
+    /// Returns `(canonical_name, sample_count)` for `name` from a single gallery listing;
+    /// unknown profiles resolve to `(name, 0)`.
+    fn resolve_profile(
+        &self,
+        detector: &AiDetectorEngine,
+        media_dir: &Path,
+        name: &str,
+    ) -> (String, usize) {
         detector
             .list_face_profiles(&self.faces_dir(media_dir))
             .into_iter()
             .find(|p| p.name.eq_ignore_ascii_case(name))
-            .map_or_else(|| name.to_string(), |p| p.name)
-    }
-
-    fn profile_sample_count(
-        &self,
-        detector: &AiDetectorEngine,
-        media_dir: &Path,
-        canonical_name: &str,
-    ) -> usize {
-        detector
-            .list_face_profiles(&self.faces_dir(media_dir))
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(canonical_name))
-            .map_or(0, |p| p.sample_count)
+            .map_or_else(|| (name.to_string(), 0), |p| (p.name, p.sample_count))
     }
 
     /// Resolves `raw_sub_label` against enrolled face profiles (preserving canonical case),
@@ -475,10 +481,9 @@ impl FaceIdentityCatalog {
         let faces_dir = self.faces_dir(media_dir);
         let (saved_path, emb) =
             detector.enroll_face_profile(&faces_dir, clean_name, sample_id, payload_bytes)?;
-        let canonical_name = self.resolve_canonical_profile_name(detector, media_dir, clean_name);
-        let sample_count = self
-            .profile_sample_count(detector, media_dir, &canonical_name)
-            .max(1);
+        let (canonical_name, listed_samples) =
+            self.resolve_profile(detector, media_dir, clean_name);
+        let sample_count = listed_samples.max(1);
 
         mirror_face_sample_to_clips(media_dir, &canonical_name, &saved_path);
 
@@ -516,15 +521,18 @@ impl FaceIdentityCatalog {
     ///
     /// Idempotent: re-running the same plan overwrites the same sample files and re-writes the
     /// same sub-labels. Events that do not exist are reported as
-    /// [`FaceBatchItemStatus::MissingEvent`] and left untouched; an unreadable crop still assigns
-    /// the sub-label ([`FaceBatchItemStatus::LabeledOnly`]), matching single-event semantics.
+    /// [`FaceBatchItemStatus::MissingEvent`] and left untouched. The sub-label is written first
+    /// and the sample is enrolled only after it lands, so a failed write never leaves an orphan
+    /// sample. When `load_sample` yields no image (no snapshot/thumbnail) or the gallery refuses
+    /// it, the event keeps the sub-label as [`FaceBatchItemStatus::LabeledOnly`] instead of
+    /// enrolling a placeholder embedding.
     pub fn enroll_batch(
         &self,
         db: &NinjaDatabase,
         detector: &AiDetectorEngine,
         media_dir: &Path,
         plan: &FaceBatchPlan,
-        load_sample: &dyn Fn(&str) -> Vec<u8>,
+        load_sample: &dyn Fn(&str) -> Option<Vec<u8>>,
         backfill_opts: Option<(f32, &BTreeMap<String, PrivacyMaskPolicy>)>,
     ) -> FaceBatchOutcome {
         let faces_dir = self.faces_dir(media_dir);
@@ -539,22 +547,18 @@ impl FaceIdentityCatalog {
                 });
                 continue;
             }
-            let sample_bytes = load_sample(event_id);
-            let enrolled = match detector.enroll_face_profile(
-                &faces_dir,
-                &canonical_name,
-                event_id,
-                &sample_bytes,
-            ) {
-                Ok((saved_path, _)) => {
-                    mirror_face_sample_to_clips(media_dir, &canonical_name, &saved_path);
-                    true
-                }
-                Err(_) => false,
-            };
             let labeled = db
                 .set_event_sub_label_with_score(event_id, Some(&canonical_name), Some(1.0))
                 .is_ok_and(|n| n > 0);
+            let enrolled = labeled
+                && load_sample(event_id).is_some_and(|sample_bytes| {
+                    detector
+                        .enroll_face_profile(&faces_dir, &canonical_name, event_id, &sample_bytes)
+                        .map(|(saved_path, _)| {
+                            mirror_face_sample_to_clips(media_dir, &canonical_name, &saved_path);
+                        })
+                        .is_ok()
+                });
             let status = match (labeled, enrolled) {
                 (true, true) => FaceBatchItemStatus::Enrolled,
                 (true, false) => FaceBatchItemStatus::LabeledOnly,
@@ -585,7 +589,7 @@ impl FaceIdentityCatalog {
         };
 
         FaceBatchOutcome {
-            sample_count: self.profile_sample_count(detector, media_dir, &canonical_name),
+            sample_count: self.resolve_profile(detector, media_dir, &canonical_name).1,
             canonical_name,
             items,
             backfilled_events,
@@ -1023,7 +1027,7 @@ pub async fn api_face_enroll_batch(
     let plan_for_batch = plan.clone();
     let batch_res = tokio::task::spawn_blocking(move || {
         let load_sample = |event_id: &str| {
-            load_event_face_sample_bytes_from_db_sync(
+            load_event_face_image_from_db_sync(
                 &state_for_batch.db,
                 &state_for_batch.media_dir,
                 &privacy_policies,
@@ -1055,12 +1059,19 @@ pub async fn api_face_enroll_batch(
     };
 
     let assigned = outcome.assigned_event_ids();
-    for event_id in &assigned {
-        crate::track_lifecycle::EventReviewCoordinator::broadcast_event_and_review_updates(
-            &state, event_id,
-        )
-        .await;
-    }
+    // Live-update subscribers after responding: up to MAX_FACE_BATCH_ITEMS sequential
+    // event/review broadcasts must not add to the request latency.
+    let state_for_broadcast = state.clone();
+    let broadcast_ids = assigned.clone();
+    tokio::spawn(async move {
+        for event_id in &broadcast_ids {
+            crate::track_lifecycle::EventReviewCoordinator::broadcast_event_and_review_updates(
+                &state_for_broadcast,
+                event_id,
+            )
+            .await;
+        }
+    });
 
     Json(json!({
         "success": !assigned.is_empty(),
@@ -1476,7 +1487,7 @@ cameras:
         seed_person_event(&db, "ev_b1", "front_door", None);
         seed_person_event(&db, "ev_b2", "backyard", Some("Someone"));
         let sample = encode_image_jpeg(&make_quadrant_test_image(112, 112)).unwrap();
-        let load_sample = |_: &str| sample.clone();
+        let load_sample = |_: &str| Some(sample.clone());
 
         // Existing "Carol" profile: a lower-case batch request must reuse its canonical casing.
         catalog
@@ -1529,7 +1540,7 @@ cameras:
         // A crop the gallery refuses (oversized) still assigns the label: LabeledOnly.
         seed_person_event(&db, "ev_b3", "front_door", None);
         let oversized = vec![0u8; 16 * 1024 * 1024 + 1];
-        let load_oversized = |_: &str| oversized.clone();
+        let load_oversized = |_: &str| Some(oversized.clone());
         let labeled_plan =
             crate::face_service::plan_face_batch_assignment("Carol", &["ev_b3".into()], false)
                 .unwrap();
@@ -1551,6 +1562,39 @@ cameras:
             Some("Carol")
         );
         assert!(!media_dir.join("faces/Carol/ev_b3.jpg").exists());
+
+        // An event with no stored snapshot/thumbnail is labelled but never enrolled as a
+        // placeholder embedding, and the production loader reports it as having no image.
+        seed_person_event(&db, "ev_b4", "front_door", None);
+        let policies = BTreeMap::new();
+        assert!(load_event_face_image_from_db_sync(&db, &media_dir, &policies, "ev_b4").is_none());
+        let load_real =
+            |id: &str| load_event_face_image_from_db_sync(&db, &media_dir, &policies, id);
+        let no_image_plan =
+            crate::face_service::plan_face_batch_assignment("Carol", &["ev_b4".into()], true)
+                .unwrap();
+        let no_image = catalog.enroll_batch(
+            &db,
+            &detector,
+            &media_dir,
+            &no_image_plan,
+            &load_real,
+            Some((0.5, &policies)),
+        );
+        assert_eq!(
+            no_image.event_ids_with(FaceBatchItemStatus::LabeledOnly),
+            vec!["ev_b4".to_string()]
+        );
+        assert_eq!(no_image.sample_count, 3, "no placeholder sample enrolled");
+        assert_eq!(
+            no_image.backfilled_events, 0,
+            "nothing enrolled, no backfill"
+        );
+        assert!(!media_dir.join("faces/Carol/ev_b4.jpg").exists());
+        assert_eq!(
+            db.get_event("ev_b4").unwrap().unwrap()["sub_label"].as_str(),
+            Some("Carol")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

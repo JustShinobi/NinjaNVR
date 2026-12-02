@@ -316,6 +316,95 @@ describe("ForensicTriageModule — createForensicTriageController", () => {
     ]);
   });
 
+  function twoChunkItems() {
+    return Array.from({ length: FACE_BATCH_CHUNK_SIZE + 1 }, (_, i) => ({
+      id: `rev_${i}`,
+      primaryEventId: `det_${i}`,
+    }));
+  }
+
+  for (const scenario of ["final chunk errors", "final chunk enrolls nothing"] as const) {
+    test(`batchAssignFaceSubLabel still runs one backfill when the ${scenario}`, async () => {
+      const calls: RecordedFetchCall[] = [];
+      const finalId = `det_${FACE_BATCH_CHUNK_SIZE}`;
+      const fetchImpl: typeof fetch = (async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : null;
+        calls.push({ url, method: init?.method || "GET", body });
+        if (!url.endsWith("/enroll_batch")) {
+          return jsonResponse(200, { success: true, updated: 1 });
+        }
+        const ids = (body?.event_ids as string[]) || [];
+        if (ids.length === 1 && ids[0] === finalId) {
+          return scenario === "final chunk errors"
+            ? jsonResponse(502, { message: "bad gateway" })
+            : jsonResponse(200, {
+                assigned_event_ids: [],
+                enrolled_event_ids: [],
+                missing_event_ids: ids,
+                backfilled_events: 0,
+              });
+        }
+        return jsonResponse(200, {
+          assigned_event_ids: ids,
+          enrolled_event_ids: ids,
+          backfilled_events: body?.backfill_events ? 7 : 0,
+        });
+      }) as typeof fetch;
+
+      const controller = createForensicTriageController({ fetchImpl });
+      const result = await controller.batchAssignFaceSubLabel({
+        items: twoChunkItems(),
+        rawName: "Erik",
+      });
+
+      const batchCalls = calls.filter((c) => c.url.endsWith("/enroll_batch"));
+      expect(batchCalls.map((c) => c.body?.backfill_events)).toEqual([false, true, true]);
+      expect(batchCalls[2].body?.event_ids).toEqual([`det_${FACE_BATCH_CHUNK_SIZE - 1}`]);
+      expect(result.totalBackfilled).toBe(7);
+      if (scenario === "final chunk errors") {
+        expect(calls.some((c) => c.url === `/api/events/${finalId}/sub_label`)).toBe(true);
+        expect(result.succeededIds.length).toBe(FACE_BATCH_CHUNK_SIZE + 1);
+      } else {
+        expect(result.failedIds).toEqual([`rev_${FACE_BATCH_CHUNK_SIZE}`]);
+      }
+    });
+  }
+
+  test("batchAssignFaceSubLabel stops between chunks once cancelled and skips the backfill retry", async () => {
+    const calls: RecordedFetchCall[] = [];
+    let cancelled = false;
+    const fetchImpl: typeof fetch = (async (input, init) => {
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : null;
+      calls.push({ url: String(input), method: init?.method || "GET", body });
+      cancelled = true; // operator navigates away while the first chunk is in flight
+      return jsonResponse(200, {
+        assigned_event_ids: body?.event_ids,
+        enrolled_event_ids: body?.event_ids,
+      });
+    }) as typeof fetch;
+    const progressLog: Array<BatchFaceProgress | null> = [];
+    const itemSuccessLog: string[] = [];
+    const controller = createForensicTriageController({ fetchImpl });
+    const result = await controller.batchAssignFaceSubLabel({
+      items: twoChunkItems(),
+      rawName: "Erik",
+      isCancelled: () => cancelled,
+      onProgress: (p) => progressLog.push(p),
+      onItemSuccess: (id) => itemSuccessLog.push(id),
+    });
+    expect(calls.length).toBe(1);
+    expect(result.succeededIds.length).toBe(FACE_BATCH_CHUNK_SIZE);
+    expect(itemSuccessLog).toEqual([]);
+    expect(progressLog.length).toBe(1);
+  });
+
   test("batchAssignFaceSubLabel reports server-side missing events as failures without marking them succeeded", async () => {
     const fetchImpl: typeof fetch = (async () =>
       jsonResponse(200, {
@@ -427,16 +516,23 @@ describe("ForensicTriageModule — createForensicTriageController", () => {
   test("parseFaceBatchEnrollResponse and chunkFaceBatchItems tolerate malformed input", () => {
     expect(parseFaceBatchEnrollResponse(null)).toEqual({
       assignedEventIds: [],
+      enrolledEventIds: [],
       backfilledEvents: 0,
       sampleCount: 0,
     });
     expect(
       parseFaceBatchEnrollResponse({
         assigned_event_ids: ["ev_1", 7, "", null, "ev_2"],
+        enrolled_event_ids: ["ev_1", {}],
         backfilled_events: "3",
         sample_count: -4,
       })
-    ).toEqual({ assignedEventIds: ["ev_1", "ev_2"], backfilledEvents: 3, sampleCount: 0 });
+    ).toEqual({
+      assignedEventIds: ["ev_1", "ev_2"],
+      enrolledEventIds: ["ev_1"],
+      backfilledEvents: 3,
+      sampleCount: 0,
+    });
     expect(parseFaceBatchEnrollResponse({ assigned_event_ids: "ev_1" }).assignedEventIds).toEqual(
       []
     );
