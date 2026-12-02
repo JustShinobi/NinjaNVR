@@ -20,9 +20,9 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::auth_gate::caller_allowed_cameras;
+use crate::media_fs::{ensure_path_within_canon_media_dir, ensure_path_within_media_dir};
 use crate::media_lifecycle::resolve_recording_disk_path;
 use crate::media_redaction::MediaDeliveryGate;
-use crate::share_engine::{ensure_path_within_canon_media_dir, ensure_path_within_media_dir};
 use crate::{AppState, is_safe_id};
 
 pub const MAX_VOD_SEGMENTS: usize = 8640;

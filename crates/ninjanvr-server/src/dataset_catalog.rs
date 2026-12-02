@@ -38,17 +38,10 @@ use crate::{
     AppState, atomic_write_within_media_subdir, caller_can_mutate, camera_privacy_mask_value,
     decode_bounded_snapshot_rgb, effective_caller_allowed_cameras, ensure_clips_artifact_path,
     ensure_dataset_sample_path, has_active_privacy_mask, is_safe_id,
-    read_bounded_non_symlink_bytes_sync, redact_image_bytes_with_privacy_mask,
-    redact_image_bytes_with_privacy_mask_async, verify_cookie_csrf_origin,
+    read_bounded_non_symlink_bytes, read_bounded_non_symlink_bytes_sync,
+    redact_image_bytes_with_privacy_mask, redact_image_bytes_with_privacy_mask_async,
+    verify_cookie_csrf_origin,
 };
-
-async fn read_bounded_non_symlink_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let p = path.to_path_buf();
-    tokio::task::spawn_blocking(move || read_bounded_non_symlink_bytes_sync(&p, max_bytes))
-        .await
-        .ok()
-        .flatten()
-}
 
 /// Maximum response payload size accepted from a Vision AI provider (2 MiB).
 pub const MAX_GENAI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;

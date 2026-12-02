@@ -13,6 +13,7 @@ pub mod face_gallery;
 pub mod federation_routes;
 pub mod live_gateway;
 pub mod mcp_routes;
+pub mod media_fs;
 pub mod media_lifecycle;
 pub mod media_redaction;
 pub mod mse_hub;
@@ -36,6 +37,11 @@ pub use live_gateway::{
     Go2RtcUpstreamPort, InMemoryGo2RtcUpstream, LiveStreamGateway, ReqwestGo2RtcUpstream,
 };
 pub use mcp_routes::*;
+pub use media_fs::ensure_path_within_media_dir;
+pub(crate) use media_fs::{
+    is_safe_id, open_regular_non_symlink_readonly, read_bounded_non_symlink_bytes,
+    read_bounded_non_symlink_bytes_sync, remove_non_symlink_dir_child,
+};
 pub use media_redaction::MediaDeliveryGate;
 pub use ninjanvr_comms::{LogBufferHub, sanitize_logged_path};
 pub use share_engine::*;
@@ -273,37 +279,6 @@ pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-pub(crate) fn open_regular_non_symlink_readonly(
-    path: &Path,
-) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    ninjanvr_config::open_regular_file_nofollow(path)
-}
-
-pub(crate) fn read_bounded_non_symlink_bytes_sync(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let (mut file, fmeta) = open_regular_non_symlink_readonly(path).ok()?;
-    if fmeta.len() > max_bytes {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(fmeta.len() as usize);
-    (&mut file)
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .ok()?;
-    if (buf.len() as u64) > max_bytes {
-        return None;
-    }
-    Some(buf)
-}
-
-async fn read_bounded_non_symlink_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let path_owned = path.to_path_buf();
-    tokio::task::spawn_blocking(move || read_bounded_non_symlink_bytes_sync(&path_owned, max_bytes))
-        .await
-        .ok()
-        .flatten()
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -7691,8 +7666,7 @@ async fn api_export_create(
     let is_safe_camera = !camera.is_empty()
         && !camera.starts_with('.')
         && !camera.contains("..")
-        && !camera.starts_with("share_redacted_")
-        && !camera.starts_with("share_clip_")
+        && !is_share_artifact_id(&camera)
         && camera
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');

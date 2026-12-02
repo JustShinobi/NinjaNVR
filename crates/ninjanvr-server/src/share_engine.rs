@@ -38,11 +38,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
+use crate::media_fs::{
+    ensure_path_within_media_dir, ensure_safe_media_subdir, is_regular_non_symlink_file,
+    is_safe_id, open_regular_non_symlink_readonly, read_bounded_non_symlink_bytes_sync,
+    read_non_symlink_string, remove_non_symlink_dir_child, write_atomic_non_symlink_file,
+};
 use crate::{
     AppState, caller_allowed_cameras, extract_authenticated_user_with_cfg,
-    infer_camera_prefix_from_id, open_regular_non_symlink_readonly,
-    read_bounded_non_symlink_bytes_sync, resolve_recording_disk_path, unix_now,
-    verify_caller_can_mutate, verify_cookie_csrf_origin, xml_escape_simple,
+    infer_camera_prefix_from_id, resolve_recording_disk_path, unix_now, verify_caller_can_mutate,
+    verify_cookie_csrf_origin, xml_escape_simple,
 };
 
 // ============================================================================
@@ -846,11 +850,37 @@ impl SharePlaybackCredit {
     }
 }
 
+/// File-name prefix of cached privacy-redacted share clips (`exports/share_redacted_{id}.mp4`).
+pub(crate) const SHARE_REDACTED_PREFIX: &str = "share_redacted_";
+/// File-name prefix of cached audio-stripped share clips (`exports/share_clip_{id}.mp4`).
+pub(crate) const SHARE_CLIP_PREFIX: &str = "share_clip_";
+
+/// Returns `true` when `id` names a derived share artifact rather than a camera, export, review
+/// or event. Such identifiers must never be accepted as user-supplied targets, otherwise a
+/// caller could address a cached derivative directly and bypass the privacy-mask pipeline.
+pub(crate) fn is_share_artifact_id(id: &str) -> bool {
+    id.starts_with(SHARE_REDACTED_PREFIX) || id.starts_with(SHARE_CLIP_PREFIX)
+}
+
+/// Maps a cached share artifact file name back to the target id it was derived from:
+/// `.share_redacted_{id}.mask_hash`, `share_redacted_{id}.{mp4,webp}` or
+/// `share_clip_{id}.{mp4,webp}`. Returns `None` for every other file name.
+fn share_artifact_target_id(file_name: &str) -> Option<&str> {
+    file_name
+        .strip_prefix('.')
+        .and_then(|s| s.strip_prefix(SHARE_REDACTED_PREFIX))
+        .and_then(|s| s.strip_suffix(".mask_hash"))
+        .or_else(|| match strip_share_artifact_prefix(file_name) {
+            (true, s) => s.strip_suffix(".mp4").or_else(|| s.strip_suffix(".webp")),
+            (false, _) => None,
+        })
+}
+
 /// Strips `share_redacted_` or `share_clip_` prefix from `raw_id`, returning `(is_share_artifact, bare_id)`.
 pub fn strip_share_artifact_prefix(raw_id: &str) -> (bool, &str) {
     if let Some(rest) = raw_id
-        .strip_prefix("share_redacted_")
-        .or_else(|| raw_id.strip_prefix("share_clip_"))
+        .strip_prefix(SHARE_REDACTED_PREFIX)
+        .or_else(|| raw_id.strip_prefix(SHARE_CLIP_PREFIX))
     {
         (true, rest)
     } else {
@@ -944,20 +974,10 @@ pub fn verify_share_token(
     Ok(payload)
 }
 
-pub(crate) fn is_safe_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.starts_with('.')
-        && !id.contains("..")
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-}
-
 pub(crate) fn is_disallowed_export_fallback_id(id: &str) -> bool {
     id.is_empty()
         || id.starts_with('.')
-        || id.starts_with("share_redacted_")
-        || id.starts_with("share_clip_")
+        || is_share_artifact_id(id)
         || id.contains("..")
         || !id
             .chars()
@@ -2391,82 +2411,115 @@ pub async fn share_player_page(
     )
 }
 
-pub fn serve_mp4_bytes_with_range(bytes: Vec<u8>, headers: &HeaderMap) -> Response {
-    let total = bytes.len();
-    if headers.contains_key(header::RANGE) {
-        let Some((start_u64, end_opt)) = parse_video_range_bounds(headers) else {
-            return (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-            )
-                .into_response();
-        };
-        let Ok(start) = usize::try_from(start_u64) else {
-            return (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-            )
-                .into_response();
-        };
-        if total == 0 || start >= total {
-            return (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-            )
-                .into_response();
-        }
-        let end = end_opt
-            .and_then(|e| usize::try_from(e).ok())
-            .map_or(total - 1, |e| e.min(total - 1));
-        let slice = bytes[start..=end].to_vec();
-        let content_range = format!("bytes {start}-{end}/{total}");
-        return (
-            StatusCode::PARTIAL_CONTENT,
-            [
-                (header::CONTENT_TYPE, "video/mp4".to_string()),
-                (header::ACCEPT_RANGES, "bytes".to_string()),
-                (header::CONTENT_RANGE, content_range),
-                (header::CONTENT_LENGTH, slice.len().to_string()),
-                (
-                    header::CONTENT_SECURITY_POLICY,
-                    "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'".to_string(),
-                ),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-                (header::REFERRER_POLICY, "no-referrer".to_string()),
-                (header::X_FRAME_OPTIONS, "DENY".to_string()),
-                (header::CACHE_CONTROL, "private, no-store".to_string()),
-                (
-                    header::HeaderName::from_static("cross-origin-resource-policy"),
-                    "same-origin".to_string(),
-                ),
-            ],
-            slice,
-        )
-            .into_response();
-    }
+/// Content-Security-Policy applied to every share MP4 response.
+const SHARE_MP4_CSP: &str =
+    "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'";
 
+/// Resolved byte window for an MP4 response of `total` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mp4ByteRange {
+    /// No `Range` header: serve the whole body with `200 OK`.
+    Full,
+    /// Inclusive `start..=end` window, served with `206 Partial Content`.
+    Partial { start: u64, end: u64 },
+    /// Malformed, reversed, multi-range or out-of-bounds `Range`: `416` with `bytes */{total}`.
+    Unsatisfiable,
+}
+
+/// Resolves the request `Range` header against a body of `total` bytes.
+///
+/// Only a single `bytes=start-[end]` spec is honoured (suffix and multi-range specs are
+/// unsatisfiable); an `end` past the body is clamped to the last byte.
+fn resolve_mp4_byte_range(headers: &HeaderMap, total: u64) -> Mp4ByteRange {
+    if !headers.contains_key(header::RANGE) {
+        return Mp4ByteRange::Full;
+    }
+    let Some((start, end_opt)) = parse_video_range_bounds(headers) else {
+        return Mp4ByteRange::Unsatisfiable;
+    };
+    if total == 0 || start >= total {
+        return Mp4ByteRange::Unsatisfiable;
+    }
+    let end = end_opt.map_or(total - 1, |e| e.min(total - 1));
+    Mp4ByteRange::Partial { start, end }
+}
+
+fn mp4_range_not_satisfiable(total: u64) -> Response {
     (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "video/mp4".to_string()),
-            (header::ACCEPT_RANGES, "bytes".to_string()),
-            (header::CONTENT_LENGTH, total.to_string()),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'".to_string(),
-            ),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-            (header::REFERRER_POLICY, "no-referrer".to_string()),
-            (header::X_FRAME_OPTIONS, "DENY".to_string()),
-            (header::CACHE_CONTROL, "private, no-store".to_string()),
-            (
-                header::HeaderName::from_static("cross-origin-resource-policy"),
-                "same-origin".to_string(),
-            ),
-        ],
-        bytes,
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        [(header::CONTENT_RANGE, format!("bytes */{total}"))],
     )
         .into_response()
+}
+
+/// Builds a hardened (`nosniff`, `no-store`, `DENY`, same-origin CORP, locked-down CSP)
+/// `video/mp4` response. `content_range` is `Some` only for `206 Partial Content`.
+fn hardened_mp4_response(
+    content_range: Option<String>,
+    content_length: u64,
+    body: Body,
+) -> Response {
+    let status = if content_range.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCEPT_RANGES, "bytes");
+    if let Some(range) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, range);
+    }
+    builder
+        .header(header::CONTENT_LENGTH, content_length)
+        .header(header::CONTENT_SECURITY_POLICY, SHARE_MP4_CSP)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header(
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            "same-origin",
+        )
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub fn serve_mp4_bytes_with_range(bytes: Vec<u8>, headers: &HeaderMap) -> Response {
+    let total = bytes.len() as u64;
+    match resolve_mp4_byte_range(headers, total) {
+        Mp4ByteRange::Full => hardened_mp4_response(None, total, Body::from(bytes)),
+        Mp4ByteRange::Unsatisfiable => mp4_range_not_satisfiable(total),
+        Mp4ByteRange::Partial { start, end } => {
+            let (Ok(start_idx), Ok(end_idx)) = (usize::try_from(start), usize::try_from(end))
+            else {
+                return mp4_range_not_satisfiable(total);
+            };
+            let slice = bytes[start_idx..=end_idx].to_vec();
+            hardened_mp4_response(
+                Some(format!("bytes {start}-{end}/{total}")),
+                slice.len() as u64,
+                Body::from(slice),
+            )
+        }
+    }
+}
+
+fn mp4_file_body(reader: tokio::io::Take<tokio::fs::File>) -> Body {
+    use tokio::io::AsyncReadExt;
+    let stream = futures_util::stream::unfold(reader, |mut r| async move {
+        let mut buf = vec![0u8; 65536];
+        match r.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), r))
+            }
+            Err(e) => Some((Err(e), r)),
+        }
+    });
+    Body::from_stream(stream)
 }
 
 pub async fn serve_mp4_file_with_range(disk_path: &Path, headers: &HeaderMap) -> Option<Response> {
@@ -2482,151 +2535,27 @@ pub async fn serve_mp4_file_with_range(disk_path: &Path, headers: &HeaderMap) ->
     }
     let total = fmeta.len();
     let mut file = tokio::fs::File::from_std(std_file);
-    if headers.contains_key(header::RANGE) {
-        let Some((start, end_opt)) = parse_video_range_bounds(headers) else {
-            return Some(
-                (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-                )
-                    .into_response(),
-            );
-        };
-        if total == 0 || start >= total {
-            return Some(
-                (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-                )
-                    .into_response(),
-            );
+    match resolve_mp4_byte_range(headers, total) {
+        Mp4ByteRange::Full => Some(hardened_mp4_response(
+            None,
+            total,
+            mp4_file_body(file.take(total)),
+        )),
+        Mp4ByteRange::Unsatisfiable => Some(mp4_range_not_satisfiable(total)),
+        Mp4ByteRange::Partial { start, end } => {
+            file.seek(std::io::SeekFrom::Start(start)).await.ok()?;
+            let slice_len = end - start + 1;
+            Some(hardened_mp4_response(
+                Some(format!("bytes {start}-{end}/{total}")),
+                slice_len,
+                mp4_file_body(file.take(slice_len)),
+            ))
         }
-        let end = end_opt.map_or(total - 1, |e| e.min(total - 1));
-        file.seek(std::io::SeekFrom::Start(start)).await.ok()?;
-        let slice_len = end - start + 1;
-        let reader = file.take(slice_len);
-        let stream = futures_util::stream::unfold(reader, |mut r| async move {
-            let mut buf = vec![0u8; 65536];
-            match r.read(&mut buf).await {
-                Ok(0) => None,
-                Ok(n) => {
-                    buf.truncate(n);
-                    Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), r))
-                }
-                Err(e) => Some((Err(e), r)),
-            }
-        });
-        let content_range = format!("bytes {start}-{end}/{total}");
-        return Some(
-            (
-                StatusCode::PARTIAL_CONTENT,
-                [
-                    (header::CONTENT_TYPE, "video/mp4".to_string()),
-                    (header::ACCEPT_RANGES, "bytes".to_string()),
-                    (header::CONTENT_RANGE, content_range),
-                    (header::CONTENT_LENGTH, slice_len.to_string()),
-                    (
-                        header::CONTENT_SECURITY_POLICY,
-                        "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'".to_string(),
-                    ),
-                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-                    (header::REFERRER_POLICY, "no-referrer".to_string()),
-                    (header::X_FRAME_OPTIONS, "DENY".to_string()),
-                    (header::CACHE_CONTROL, "private, no-store".to_string()),
-                    (
-                        header::HeaderName::from_static("cross-origin-resource-policy"),
-                        "same-origin".to_string(),
-                    ),
-                ],
-                Body::from_stream(stream),
-            )
-                .into_response(),
-        );
     }
-
-    let reader = file.take(total);
-    let stream = futures_util::stream::unfold(reader, |mut r| async move {
-        let mut buf = vec![0u8; 65536];
-        match r.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), r))
-            }
-            Err(e) => Some((Err(e), r)),
-        }
-    });
-    Some(
-        (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "video/mp4".to_string()),
-                (header::ACCEPT_RANGES, "bytes".to_string()),
-                (header::CONTENT_LENGTH, total.to_string()),
-                (
-                    header::CONTENT_SECURITY_POLICY,
-                    "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'".to_string(),
-                ),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-                (header::REFERRER_POLICY, "no-referrer".to_string()),
-                (header::X_FRAME_OPTIONS, "DENY".to_string()),
-                (header::CACHE_CONTROL, "private, no-store".to_string()),
-                (
-                    header::HeaderName::from_static("cross-origin-resource-policy"),
-                    "same-origin".to_string(),
-                ),
-            ],
-            Body::from_stream(stream),
-        )
-            .into_response(),
-    )
 }
 
 pub(crate) fn has_active_privacy_mask(mask: Option<&Value>) -> bool {
     ninjanvr_vision::PrivacyMaskPolicy::from_optional_value(mask, 0, 0).is_configured()
-}
-
-pub(crate) fn ensure_path_within_canon_media_dir(
-    media_dir_canon: &Path,
-    candidate: &Path,
-) -> Option<PathBuf> {
-    if candidate.as_os_str().is_empty()
-        || candidate
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return None;
-    }
-    let lmeta = std::fs::symlink_metadata(candidate).ok()?;
-    if lmeta.file_type().is_symlink() {
-        return None;
-    }
-    let candidate_canon = std::fs::canonicalize(candidate).ok()?;
-    let cmeta = std::fs::symlink_metadata(&candidate_canon).ok()?;
-    if cmeta.file_type().is_symlink() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if lmeta.dev() != cmeta.dev() || lmeta.ino() != cmeta.ino() {
-            return None;
-        }
-    }
-    let rel = candidate_canon.strip_prefix(media_dir_canon).ok()?;
-    if rel.as_os_str().is_empty()
-        || rel
-            .components()
-            .any(|c| c.as_os_str().to_str().is_none_or(|s| s.starts_with('.')))
-    {
-        return None;
-    }
-    Some(candidate_canon)
-}
-
-pub fn ensure_path_within_media_dir(media_dir: &Path, candidate: &Path) -> Option<PathBuf> {
-    let media_dir_canon = std::fs::canonicalize(media_dir).ok()?;
-    ensure_path_within_canon_media_dir(&media_dir_canon, candidate)
 }
 
 pub fn compute_privacy_mask_hash(privacy_mask: Option<&Value>) -> String {
@@ -2642,101 +2571,6 @@ pub(crate) async fn acquire_share_clip_lock(
     clip_key: &str,
 ) -> Arc<tokio::sync::Mutex<()>> {
     state.share_engine.acquire_clip_lock(clip_key).await
-}
-
-pub(crate) fn is_regular_non_symlink_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
-}
-
-pub(crate) fn ensure_safe_media_subdir(media_dir: &Path, subdir: &str) -> Option<PathBuf> {
-    if subdir.is_empty() || subdir.contains("..") || subdir.contains(['/', '\\']) {
-        return None;
-    }
-    if std::fs::symlink_metadata(media_dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        return None;
-    }
-    let dir_path = media_dir.join(subdir);
-    if !dir_path.exists() {
-        std::fs::create_dir_all(&dir_path).ok()?;
-    }
-    let meta = std::fs::symlink_metadata(&dir_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return None;
-    }
-    let media_canon = std::fs::canonicalize(media_dir).ok()?;
-    let dir_canon = std::fs::canonicalize(&dir_path).ok()?;
-    if !dir_canon.starts_with(&media_canon) || dir_canon == media_canon {
-        return None;
-    }
-    Some(dir_canon)
-}
-
-pub(crate) fn read_non_symlink_string(path: &Path) -> Option<String> {
-    let bytes = read_bounded_non_symlink_bytes_sync(path, 4096)?;
-    String::from_utf8(bytes).ok()
-}
-
-pub(crate) fn write_atomic_non_symlink_file(dir: &Path, filename: &str, contents: &[u8]) -> bool {
-    use std::io::Write;
-    if filename.is_empty() || filename.contains("..") || filename.contains(['/', '\\']) {
-        return false;
-    }
-    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
-        return false;
-    };
-    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
-        return false;
-    }
-    let target_path = dir.join(filename);
-    if let Ok(target_meta) = std::fs::symlink_metadata(&target_path)
-        && (target_meta.file_type().is_symlink() || target_meta.file_type().is_dir())
-    {
-        let _ = std::fs::remove_file(&target_path);
-        if std::fs::symlink_metadata(&target_path).is_ok() {
-            return false;
-        }
-    }
-    let nonce: u64 = rand::random();
-    let tmp_path = dir.join(format!(".{filename}.{nonce:016x}.tmp"));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(nix::libc::O_NOFOLLOW);
-    }
-    let Ok(mut tmp_file) = opts.open(&tmp_path) else {
-        return false;
-    };
-    if tmp_file.write_all(contents).is_err() {
-        drop(tmp_file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return false;
-    }
-    drop(tmp_file);
-    if let Ok(target_meta) = std::fs::symlink_metadata(&target_path)
-        && (target_meta.file_type().is_symlink() || target_meta.file_type().is_dir())
-    {
-        let _ = std::fs::remove_file(&tmp_path);
-        return false;
-    }
-    let ok = std::fs::rename(&tmp_path, &target_path).is_ok();
-    let _ = std::fs::remove_file(&tmp_path);
-    ok
-}
-
-pub(crate) fn remove_non_symlink_dir_child(dir: &Path, filename: &str) {
-    if filename.is_empty() || filename.contains("..") || filename.contains(['/', '\\']) {
-        return;
-    }
-    if std::fs::symlink_metadata(dir)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
-    {
-        let p = dir.join(filename);
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_dir()) {
-            let _ = std::fs::remove_file(p);
-        }
-    }
 }
 
 pub(crate) fn is_cached_share_artifact_stale(
@@ -2872,16 +2706,7 @@ pub fn cleanup_camera_share_clip_artifacts_in_range(
             let Some(fname_str) = fname.to_str() else {
                 continue;
             };
-            let target_id = fname_str
-                .strip_prefix(".share_redacted_")
-                .and_then(|s| s.strip_suffix(".mask_hash"))
-                .or_else(|| {
-                    fname_str
-                        .strip_prefix("share_redacted_")
-                        .or_else(|| fname_str.strip_prefix("share_clip_"))
-                        .and_then(|s| s.strip_suffix(".mp4").or_else(|| s.strip_suffix(".webp")))
-                });
-            let Some(tid) = target_id else {
+            let Some(tid) = share_artifact_target_id(fname_str) else {
                 continue;
             };
             let mut should_clean = false;
@@ -4468,5 +4293,385 @@ cameras:
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // Pure invariants: token envelope, range resolution, artifact namespace.
+    // ------------------------------------------------------------------------
+
+    const UNIT_SECRET: &str = "unit-test-jwt-secret-key-0123456789abcdef";
+
+    fn export_payload(exp: u64) -> ShareTokenPayload {
+        ShareTokenPayload {
+            k: "export".to_string(),
+            id: "front_door_100_110".to_string(),
+            exp,
+            cam: Some("front_door".to_string()),
+            jti: Some("shr_unit_jti".to_string()),
+        }
+    }
+
+    /// Signs an arbitrary already-encoded payload segment exactly like [`sign_share_token`].
+    fn sign_raw_segment(secret: &str, payload_b64: &str) -> String {
+        let subkey = derive_share_signing_key(secret);
+        let mut mac = Hmac::<Sha256>::new_from_slice(&subkey).expect("HMAC accepts any key");
+        mac.update(b"ninjanvr-share-v1.");
+        mac.update(payload_b64.as_bytes());
+        let sig =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        format!("{payload_b64}.{sig}")
+    }
+
+    fn range_headers(spec: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, spec.parse().expect("header value"));
+        headers
+    }
+
+    #[test]
+    fn share_signing_key_is_domain_separated_and_deterministic() {
+        let a = derive_share_signing_key(UNIT_SECRET);
+        assert_eq!(a, derive_share_signing_key(UNIT_SECRET));
+        assert_ne!(a, derive_share_signing_key("another-secret"));
+        assert_ne!(&a[..], &Sha256::digest(UNIT_SECRET.as_bytes())[..]);
+        assert_ne!(
+            &a[..],
+            UNIT_SECRET
+                .as_bytes()
+                .get(..32)
+                .expect("secret is 32+ bytes")
+        );
+    }
+
+    #[test]
+    fn share_token_rejects_malformed_envelopes_with_forbidden() {
+        let now = 1_750_000_000u64;
+        let token = sign_share_token(UNIT_SECRET, &export_payload(now + 60));
+        let (payload_b64, sig_b64) = token.split_once('.').expect("two segments");
+
+        for bad in [
+            String::new(),
+            payload_b64.to_string(),
+            format!("{payload_b64}."),
+            format!(".{sig_b64}"),
+            format!("{payload_b64}.!!not-base64!!"),
+            format!("{payload_b64}.{}", &sig_b64[..sig_b64.len() - 4]),
+            format!("{payload_b64}x.{sig_b64}"),
+            format!("{payload_b64}.{sig_b64}.extra"),
+        ] {
+            assert_eq!(
+                verify_share_token(UNIT_SECRET, &bad, now).unwrap_err(),
+                StatusCode::FORBIDDEN,
+                "{bad:?} must be rejected"
+            );
+        }
+
+        // A valid signature lifted onto a different payload must not verify.
+        let other = sign_share_token(
+            UNIT_SECRET,
+            &ShareTokenPayload {
+                id: "front_door_999_1000".to_string(),
+                ..export_payload(now + 60)
+            },
+        );
+        let (other_payload, _) = other.split_once('.').expect("two segments");
+        assert_eq!(
+            verify_share_token(UNIT_SECRET, &format!("{other_payload}.{sig_b64}"), now)
+                .unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn share_token_rejects_authentic_but_invalid_claims() {
+        let now = 1_750_000_000u64;
+        let non_json = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"not json");
+        assert_eq!(
+            verify_share_token(UNIT_SECRET, &sign_raw_segment(UNIT_SECRET, &non_json), now)
+                .unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        for kind in ["admin", "recording", "", "EXPORT"] {
+            let token = sign_share_token(
+                UNIT_SECRET,
+                &ShareTokenPayload {
+                    k: kind.to_string(),
+                    ..export_payload(now + 60)
+                },
+            );
+            assert_eq!(
+                verify_share_token(UNIT_SECRET, &token, now).unwrap_err(),
+                StatusCode::FORBIDDEN,
+                "kind {kind:?} must be rejected"
+            );
+        }
+        for kind in ["export", "review", "event"] {
+            let token = sign_share_token(
+                UNIT_SECRET,
+                &ShareTokenPayload {
+                    k: kind.to_string(),
+                    ..export_payload(now + 60)
+                },
+            );
+            assert!(
+                verify_share_token(UNIT_SECRET, &token, now).is_ok(),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn share_token_expiry_boundary_is_exclusive() {
+        let now = 1_750_000_000u64;
+        let at_now = sign_share_token(UNIT_SECRET, &export_payload(now));
+        assert_eq!(
+            verify_share_token(UNIT_SECRET, &at_now, now).unwrap_err(),
+            StatusCode::GONE
+        );
+        let next_second = sign_share_token(UNIT_SECRET, &export_payload(now + 1));
+        assert_eq!(
+            verify_share_token(UNIT_SECRET, &next_second, now)
+                .expect("valid until exp")
+                .exp,
+            now + 1
+        );
+        // Signature is checked before expiry: a forged expired token stays FORBIDDEN.
+        assert_eq!(
+            verify_share_token("wrong-secret", &at_now, now).unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn range_resolution_matches_single_range_contract() {
+        let total = 100u64;
+        assert_eq!(
+            resolve_mp4_byte_range(&HeaderMap::new(), total),
+            Mp4ByteRange::Full
+        );
+        let cases: &[(&str, Mp4ByteRange)] = &[
+            ("bytes=0-1", Mp4ByteRange::Partial { start: 0, end: 1 }),
+            ("bytes=10-", Mp4ByteRange::Partial { start: 10, end: 99 }),
+            (
+                "bytes=10-5000",
+                Mp4ByteRange::Partial { start: 10, end: 99 },
+            ),
+            (" bytes= 5 - 9 ", Mp4ByteRange::Partial { start: 5, end: 9 }),
+            ("bytes=99-99", Mp4ByteRange::Partial { start: 99, end: 99 }),
+            ("bytes=100-", Mp4ByteRange::Unsatisfiable),
+            ("bytes=9-5", Mp4ByteRange::Unsatisfiable),
+            ("bytes=-10", Mp4ByteRange::Unsatisfiable),
+            ("bytes=0-1,5-6", Mp4ByteRange::Unsatisfiable),
+            ("items=0-1", Mp4ByteRange::Unsatisfiable),
+            ("bytes=abc-", Mp4ByteRange::Unsatisfiable),
+            ("bytes=18446744073709551615-", Mp4ByteRange::Unsatisfiable),
+        ];
+        for (spec, expected) in cases {
+            assert_eq!(
+                resolve_mp4_byte_range(&range_headers(spec), total),
+                *expected,
+                "{spec:?}"
+            );
+        }
+        assert_eq!(
+            resolve_mp4_byte_range(&range_headers("bytes=0-"), 0),
+            Mp4ByteRange::Unsatisfiable
+        );
+    }
+
+    fn assert_hardened_mp4_headers(resp: &Response) {
+        let h = resp.headers();
+        assert_eq!(h[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(h[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(h[header::CONTENT_SECURITY_POLICY], SHARE_MP4_CSP);
+        assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(h[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(h["cross-origin-resource-policy"], "same-origin");
+    }
+
+    async fn body_bytes(resp: Response) -> Vec<u8> {
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body")
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn in_memory_mp4_serving_honours_ranges_with_hardened_headers() {
+        let bytes: Vec<u8> = (0u8..10).collect();
+
+        let full = serve_mp4_bytes_with_range(bytes.clone(), &HeaderMap::new());
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_hardened_mp4_headers(&full);
+        assert_eq!(full.headers()[header::CONTENT_LENGTH], "10");
+        assert!(full.headers().get(header::CONTENT_RANGE).is_none());
+        assert_eq!(body_bytes(full).await, bytes);
+
+        let probe = serve_mp4_bytes_with_range(bytes.clone(), &range_headers("bytes=0-1"));
+        assert_eq!(probe.status(), StatusCode::PARTIAL_CONTENT);
+        assert_hardened_mp4_headers(&probe);
+        assert_eq!(probe.headers()[header::CONTENT_RANGE], "bytes 0-1/10");
+        assert_eq!(probe.headers()[header::CONTENT_LENGTH], "2");
+        assert_eq!(body_bytes(probe).await, vec![0, 1]);
+
+        let tail = serve_mp4_bytes_with_range(bytes.clone(), &range_headers("bytes=7-99"));
+        assert_eq!(tail.headers()[header::CONTENT_RANGE], "bytes 7-9/10");
+        assert_eq!(body_bytes(tail).await, vec![7, 8, 9]);
+
+        for spec in ["bytes=10-", "bytes=5-2", "bytes=-3", "garbage"] {
+            let resp = serve_mp4_bytes_with_range(bytes.clone(), &range_headers(spec));
+            assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE, "{spec}");
+            assert_eq!(resp.headers()[header::CONTENT_RANGE], "bytes */10");
+            assert!(body_bytes(resp).await.is_empty());
+        }
+
+        let empty = serve_mp4_bytes_with_range(Vec::new(), &range_headers("bytes=0-"));
+        assert_eq!(empty.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(empty.headers()[header::CONTENT_RANGE], "bytes */0");
+    }
+
+    #[tokio::test]
+    async fn file_mp4_serving_streams_ranges_and_refuses_symlinks() {
+        /// Removes the scratch directory even when an assertion panics.
+        struct ScratchDir(PathBuf);
+        impl Drop for ScratchDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = ScratchDir(std::env::temp_dir().join(format!(
+            "ninjanvr-share-range-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        )));
+        let dir = scratch.0.clone();
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("clip.mp4");
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &bytes).expect("write");
+
+        let full = serve_mp4_file_with_range(&file, &HeaderMap::new())
+            .await
+            .expect("served");
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_hardened_mp4_headers(&full);
+        assert_eq!(full.headers()[header::CONTENT_LENGTH], "200000");
+        assert_eq!(body_bytes(full).await, bytes);
+
+        let mid = serve_mp4_file_with_range(&file, &range_headers("bytes=70000-140000"))
+            .await
+            .expect("served");
+        assert_eq!(mid.status(), StatusCode::PARTIAL_CONTENT);
+        assert_hardened_mp4_headers(&mid);
+        assert_eq!(
+            mid.headers()[header::CONTENT_RANGE],
+            "bytes 70000-140000/200000"
+        );
+        assert_eq!(mid.headers()[header::CONTENT_LENGTH], "70001");
+        assert_eq!(body_bytes(mid).await, bytes[70000..=140000].to_vec());
+
+        let past = serve_mp4_file_with_range(&file, &range_headers("bytes=200000-"))
+            .await
+            .expect("served");
+        assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(past.headers()[header::CONTENT_RANGE], "bytes */200000");
+
+        assert!(
+            serve_mp4_file_with_range(&dir.join("missing.mp4"), &HeaderMap::new())
+                .await
+                .is_none()
+        );
+        assert!(
+            serve_mp4_file_with_range(&dir, &HeaderMap::new())
+                .await
+                .is_none()
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.mp4");
+            std::os::unix::fs::symlink(&file, &link).expect("symlink");
+            assert!(
+                serve_mp4_file_with_range(&link, &HeaderMap::new())
+                    .await
+                    .is_none(),
+                "symlinked share artifacts must never be served"
+            );
+        }
+    }
+
+    #[test]
+    fn share_artifact_namespace_is_reserved() {
+        assert!(is_share_artifact_id("share_redacted_front_door_1_2"));
+        assert!(is_share_artifact_id("share_clip_front_door_1_2"));
+        assert!(!is_share_artifact_id("front_door_1_2"));
+        assert!(!is_share_artifact_id("shared_front_door"));
+        assert_eq!(
+            strip_share_artifact_prefix("share_redacted_ev_1"),
+            (true, "ev_1")
+        );
+        assert_eq!(
+            strip_share_artifact_prefix("share_clip_ev_1"),
+            (true, "ev_1")
+        );
+        assert_eq!(strip_share_artifact_prefix("ev_1"), (false, "ev_1"));
+
+        for bad in [
+            "",
+            ".hidden",
+            "share_redacted_front_door_1_2",
+            "share_clip_front_door_1_2",
+            "a..b",
+            "a/b",
+            "cam 1",
+        ] {
+            assert!(is_disallowed_export_fallback_id(bad), "{bad:?}");
+        }
+        assert!(!is_disallowed_export_fallback_id("front_door_100_110.mp4"));
+    }
+
+    #[test]
+    fn privacy_mask_hash_is_stable_and_mask_sensitive() {
+        let unmasked = compute_privacy_mask_hash(None);
+        assert_eq!(
+            unmasked,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mask_a = json!(["0.1,0.1,0.5,0.1,0.5,0.5"]);
+        let mask_a_rebuilt = json!(["0.1,0.1,0.5,0.1,0.5,0.5"]);
+        let mask_b = json!(["0.1,0.1,0.5,0.1,0.5,0.6"]);
+        let hash_a = compute_privacy_mask_hash(Some(&mask_a));
+        assert_eq!(hash_a.len(), 64);
+        assert!(hash_a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(hash_a, compute_privacy_mask_hash(Some(&mask_a_rebuilt)));
+        assert_ne!(hash_a, compute_privacy_mask_hash(Some(&mask_b)));
+        assert_ne!(hash_a, unmasked);
+        assert!(!has_active_privacy_mask(None));
+        assert!(!has_active_privacy_mask(Some(&json!([]))));
+        assert!(
+            has_active_privacy_mask(Some(&mask_a)),
+            "a configured polygon must be reported as an active mask"
+        );
+    }
+
+    #[test]
+    fn share_artifact_file_names_map_back_to_their_target() {
+        for (name, expected) in [
+            (".share_redacted_ev_1.mask_hash", Some("ev_1")),
+            ("share_redacted_ev_1.mp4", Some("ev_1")),
+            ("share_redacted_ev_1.webp", Some("ev_1")),
+            ("share_clip_front_door_1_2.mp4", Some("front_door_1_2")),
+            ("share_clip_ev_1.webp", Some("ev_1")),
+            ("share_clip_ev_1.mask_hash", None),
+            (".share_clip_ev_1.mask_hash", None),
+            (".share_redacted_ev_1.mask_hash.0123456789abcdef.tmp", None),
+            ("share_redacted_ev_1.jpg", None),
+            ("ev_1.mp4", None),
+            ("shared_ev_1.mp4", None),
+            ("", None),
+        ] {
+            assert_eq!(share_artifact_target_id(name), expected, "{name:?}");
+        }
     }
 }
