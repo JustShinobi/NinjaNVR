@@ -37,6 +37,12 @@ use serde_json::{Value, json};
 use crate::dataset_catalog::{
     MAX_DATASET_SAMPLE_FILE_BYTES, event_uses_xywh_norm_boxes, extract_event_box_array,
 };
+use crate::face_service::{
+    FaceBatchEnrollBody, FaceBatchItemOutcome, FaceBatchItemStatus, FaceBatchOutcome,
+    FaceBatchPlan, FaceSampleSource, FaceServiceError, event_is_auto_assignable,
+    parse_face_enrollment_request, placeholder_face_sample, plan_face_batch_assignment,
+    resolve_auto_assignment,
+};
 use crate::media_redaction::MediaDeliveryGate;
 use crate::{
     AppState, caller_can_mutate, decode_bounded_snapshot_rgb, effective_caller_allowed_cameras,
@@ -52,18 +58,6 @@ pub struct SubLabelBody {
     pub sub_label_score: Option<f64>,
     #[serde(default, alias = "enrollFace")]
     pub enroll_face: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub struct FaceEnrollBody {
-    #[serde(default, alias = "eventId")]
-    pub event_id: Option<String>,
-    #[serde(default, alias = "imageBase64", alias = "image")]
-    pub image_base64: Option<String>,
-    #[serde(default, alias = "assignSubLabel")]
-    pub assign_sub_label: Option<bool>,
-    #[serde(default, alias = "backfillEvents")]
-    pub backfill_events: Option<bool>,
 }
 
 /// Outcome of enrolling a face profile sample through [`FaceIdentityCatalog::enroll_profile`].
@@ -339,21 +333,20 @@ pub fn backfill_face_gallery_events_with_db(
         if exclude_event_id.is_some_and(|ex| ex == ev_id) {
             continue;
         };
-        let existing_sub = ev["sub_label"]
-            .as_str()
-            .or_else(|| ev["data"]["sub_label"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
-        if existing_sub.is_some() {
+        if !event_is_auto_assignable(&ev) {
             continue;
-        };
+        }
         let sample_bytes =
             load_event_face_sample_bytes_from_db_sync(db, media_dir, privacy_policies, ev_id);
-        if let Some(m) =
-            detector.match_face_crop(faces_dir, &sample_bytes, similarity_threshold, false)
-            && m.is_known
+        let face_match =
+            detector.match_face_crop(faces_dir, &sample_bytes, similarity_threshold, false);
+        if let Some(assignment) = resolve_auto_assignment(face_match.as_ref(), similarity_threshold)
             && db
-                .set_event_sub_label_with_score(ev_id, Some(&m.sub_label), Some(m.score as f64))
+                .set_event_sub_label_with_score(
+                    ev_id,
+                    Some(&assignment.sub_label),
+                    Some(assignment.score),
+                )
                 .unwrap_or(0)
                 > 0
         {
@@ -396,6 +389,34 @@ impl FaceIdentityCatalog {
         media_dir.join("faces")
     }
 
+    /// Resolves `name` case-insensitively against enrolled profiles so `alice` maps onto an
+    /// existing `Alice` gallery instead of forking a second identity.
+    pub fn resolve_canonical_profile_name(
+        &self,
+        detector: &AiDetectorEngine,
+        media_dir: &Path,
+        name: &str,
+    ) -> String {
+        detector
+            .list_face_profiles(&self.faces_dir(media_dir))
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .map_or_else(|| name.to_string(), |p| p.name)
+    }
+
+    fn profile_sample_count(
+        &self,
+        detector: &AiDetectorEngine,
+        media_dir: &Path,
+        canonical_name: &str,
+    ) -> usize {
+        detector
+            .list_face_profiles(&self.faces_dir(media_dir))
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(canonical_name))
+            .map_or(0, |p| p.sample_count)
+    }
+
     /// Resolves `raw_sub_label` against enrolled face profiles (preserving canonical case),
     /// updates `event_id` in `db`, and optionally enrolls `enroll_sample_bytes` into the gallery.
     // Narrow dependency injection (db, detector, media_dir) keeps unit tests deterministic without AppState
@@ -414,13 +435,7 @@ impl FaceIdentityCatalog {
         let canonical = raw_sub_label
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| {
-                let profiles = detector.list_face_profiles(&faces_dir);
-                profiles
-                    .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(s))
-                    .map_or_else(|| s.to_string(), |p| p.name.clone())
-            });
+            .map(|s| self.resolve_canonical_profile_name(detector, media_dir, s));
         let updated = db
             .set_event_sub_label_with_score(event_id, canonical.as_deref(), score)
             .unwrap_or(0);
@@ -460,13 +475,10 @@ impl FaceIdentityCatalog {
         let faces_dir = self.faces_dir(media_dir);
         let (saved_path, emb) =
             detector.enroll_face_profile(&faces_dir, clean_name, sample_id, payload_bytes)?;
-        let profiles = detector.list_face_profiles(&faces_dir);
-        let matched_profile = profiles
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(clean_name));
-        let canonical_name =
-            matched_profile.map_or_else(|| clean_name.to_string(), |p| p.name.clone());
-        let sample_count = matched_profile.map_or(1, |p| p.sample_count);
+        let canonical_name = self.resolve_canonical_profile_name(detector, media_dir, clean_name);
+        let sample_count = self
+            .profile_sample_count(detector, media_dir, &canonical_name)
+            .max(1);
 
         mirror_face_sample_to_clips(media_dir, &canonical_name, &saved_path);
 
@@ -496,6 +508,88 @@ impl FaceIdentityCatalog {
             backfilled_events,
             saved_path,
         })
+    }
+
+    /// Assigns `plan.profile_name` to every event in `plan` and enrolls each event's face crop
+    /// (loaded through `load_sample`) as `<event_id>.jpg` in the gallery, then runs at most one
+    /// historical backfill for the whole batch.
+    ///
+    /// Idempotent: re-running the same plan overwrites the same sample files and re-writes the
+    /// same sub-labels. Events that do not exist are reported as
+    /// [`FaceBatchItemStatus::MissingEvent`] and left untouched; an unreadable crop still assigns
+    /// the sub-label ([`FaceBatchItemStatus::LabeledOnly`]), matching single-event semantics.
+    pub fn enroll_batch(
+        &self,
+        db: &NinjaDatabase,
+        detector: &AiDetectorEngine,
+        media_dir: &Path,
+        plan: &FaceBatchPlan,
+        load_sample: &dyn Fn(&str) -> Vec<u8>,
+        backfill_opts: Option<(f32, &BTreeMap<String, PrivacyMaskPolicy>)>,
+    ) -> FaceBatchOutcome {
+        let faces_dir = self.faces_dir(media_dir);
+        let canonical_name =
+            self.resolve_canonical_profile_name(detector, media_dir, &plan.profile_name);
+        let mut items = Vec::with_capacity(plan.event_ids.len());
+        for event_id in &plan.event_ids {
+            if !matches!(db.get_event(event_id), Ok(Some(_))) {
+                items.push(FaceBatchItemOutcome {
+                    event_id: event_id.clone(),
+                    status: FaceBatchItemStatus::MissingEvent,
+                });
+                continue;
+            }
+            let sample_bytes = load_sample(event_id);
+            let enrolled = match detector.enroll_face_profile(
+                &faces_dir,
+                &canonical_name,
+                event_id,
+                &sample_bytes,
+            ) {
+                Ok((saved_path, _)) => {
+                    mirror_face_sample_to_clips(media_dir, &canonical_name, &saved_path);
+                    true
+                }
+                Err(_) => false,
+            };
+            let labeled = db
+                .set_event_sub_label_with_score(event_id, Some(&canonical_name), Some(1.0))
+                .is_ok_and(|n| n > 0);
+            let status = match (labeled, enrolled) {
+                (true, true) => FaceBatchItemStatus::Enrolled,
+                (true, false) => FaceBatchItemStatus::LabeledOnly,
+                (false, _) => FaceBatchItemStatus::Failed,
+            };
+            items.push(FaceBatchItemOutcome {
+                event_id: event_id.clone(),
+                status,
+            });
+        }
+
+        let any_enrolled = items
+            .iter()
+            .any(|i| i.status == FaceBatchItemStatus::Enrolled);
+        let backfilled_events = match backfill_opts {
+            Some((similarity_threshold, privacy_policies)) if any_enrolled => {
+                backfill_face_gallery_events_with_db(
+                    db,
+                    detector,
+                    media_dir,
+                    &faces_dir,
+                    similarity_threshold,
+                    privacy_policies,
+                    None,
+                )
+            }
+            _ => 0,
+        };
+
+        FaceBatchOutcome {
+            sample_count: self.profile_sample_count(detector, media_dir, &canonical_name),
+            canonical_name,
+            items,
+            backfilled_events,
+        }
     }
 
     /// Deletes a face profile from `faces_dir`, cleans up `clips/faces/<profile>/`, and clears
@@ -773,96 +867,24 @@ pub async fn api_face_enroll(
     AxumPath(name): AxumPath<String>,
     body_bytes: Bytes,
 ) -> Response {
-    if !verify_cookie_csrf_origin(&headers, &uri) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "success": false,
-                "message": "Cross-origin cookie request rejected (Origin/Host mismatch)"
-            })),
-        )
-            .into_response();
+    if let Some(rejection) = face_gallery_mutation_guard(&state, &jar, &uri, &headers).await {
+        return rejection;
     }
-    if !caller_can_mutate(&state, &jar, &headers, true).await {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "success": false, "message": "Admin role required" })),
-        )
-            .into_response();
-    }
-    if let Some(allowed) = effective_caller_allowed_cameras(&state, &jar, &headers).await
-        && !allowed.iter().any(|a| a == "*")
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "success": false, "message": "Camera-restricted users cannot modify global face gallery" })),
-        )
-            .into_response();
-    }
-    let Some(clean_name) = ninjanvr_infer::sanitize_face_profile_name(&name) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": "Invalid face profile name" })),
-        )
-            .into_response();
+    let plan = match parse_face_enrollment_request(&name, &body_bytes, unix_now()) {
+        Ok(plan) => plan,
+        Err(err) => return face_service_error_response(&err),
     };
-
-    let mut sample_id = format!("enroll_{}", unix_now());
-    let mut event_to_assign: Option<String> = None;
-    let mut should_backfill = false;
-    let first_non_ws = body_bytes
-        .iter()
-        .copied()
-        .find(|b| !b.is_ascii_whitespace());
-    let payload_bytes: Vec<u8> = if body_bytes.is_empty() {
-        format!("face-profile:{clean_name}").into_bytes()
-    } else if first_non_ws == Some(b'{') {
-        let Ok(parsed) = serde_json::from_slice::<FaceEnrollBody>(&body_bytes) else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(
-                    json!({ "success": false, "message": "Invalid JSON face enrollment payload" }),
-                ),
-            )
-                .into_response();
-        };
-        should_backfill = parsed.backfill_events.unwrap_or(false);
-        if let Some(ref ev_id) = parsed.event_id
-            && !ev_id.trim().is_empty()
-        {
-            let trimmed_ev = ev_id.trim();
-            if !is_safe_id(trimmed_ev) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "success": false, "message": "Invalid event_id" })),
-                )
-                    .into_response();
-            }
-            sample_id = trimmed_ev.to_string();
-            if parsed.assign_sub_label.unwrap_or(true) {
-                event_to_assign = Some(sample_id.clone());
-            }
+    let payload_bytes: Vec<u8> = match plan.source {
+        FaceSampleSource::Inline(bytes) => bytes,
+        FaceSampleSource::EventSnapshot(ref ev_id) => {
+            load_event_face_sample_bytes(&state, ev_id).await
         }
-        if let Some(ref b64) = parsed.image_base64
-            && !b64.trim().is_empty()
-        {
-            let stripped = b64
-                .trim()
-                .split_once(";base64,")
-                .map_or_else(|| b64.trim(), |(_, data)| data);
-            base64::engine::general_purpose::STANDARD
-                .decode(stripped)
-                .unwrap_or_else(|_| stripped.as_bytes().to_vec())
-        } else if let Some(ref ev_id) = parsed.event_id
-            && !ev_id.trim().is_empty()
-        {
-            load_event_face_sample_bytes(&state, ev_id.trim()).await
-        } else {
-            format!("face-profile:{clean_name}").into_bytes()
-        }
-    } else {
-        body_bytes.to_vec()
+        FaceSampleSource::Placeholder => placeholder_face_sample(&plan.profile_name),
     };
+    let clean_name = plan.profile_name;
+    let sample_id = plan.sample_id;
+    let event_to_assign = plan.event_to_assign;
+    let should_backfill = plan.backfill_events;
 
     let (similarity_threshold, privacy_policies) = {
         let cfg = state.config.read().await;
@@ -911,6 +933,149 @@ pub async fn api_face_enroll(
         )
             .into_response(),
     }
+}
+
+fn face_service_error_response(err: &FaceServiceError) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "success": false, "message": err.to_string() })),
+    )
+        .into_response()
+}
+
+/// Rejects requests that may not mutate the global face gallery: cross-origin cookie
+/// requests, non-admin callers, and camera-restricted callers.
+async fn face_gallery_mutation_guard(
+    state: &AppState,
+    jar: &CookieJar,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    if !verify_cookie_csrf_origin(headers, uri) {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "success": false,
+                    "message": "Cross-origin cookie request rejected (Origin/Host mismatch)"
+                })),
+            )
+                .into_response(),
+        );
+    }
+    if !caller_can_mutate(state, jar, headers, true).await {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "success": false, "message": "Admin role required" })),
+            )
+                .into_response(),
+        );
+    }
+    if let Some(allowed) = effective_caller_allowed_cameras(state, jar, headers).await
+        && !allowed.iter().any(|a| a == "*")
+    {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "success": false, "message": "Camera-restricted users cannot modify global face gallery" })),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+/// `POST /api/faces/{name}/enroll_batch` — assigns `name` to up to
+/// [`crate::face_service::MAX_FACE_BATCH_ITEMS`] events and enrolls each event's face crop in one
+/// request, running gallery backfill at most once.
+pub async fn api_face_enroll_batch(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    uri: Uri,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    body_bytes: Bytes,
+) -> Response {
+    if let Some(rejection) = face_gallery_mutation_guard(&state, &jar, &uri, &headers).await {
+        return rejection;
+    }
+    let Ok(body) = serde_json::from_slice::<FaceBatchEnrollBody>(&body_bytes) else {
+        return face_service_error_response(&FaceServiceError::InvalidPayload);
+    };
+    let plan = match plan_face_batch_assignment(
+        &name,
+        &body.event_ids,
+        body.backfill_events.unwrap_or(false),
+    ) {
+        Ok(plan) => plan,
+        Err(err) => return face_service_error_response(&err),
+    };
+
+    let (similarity_threshold, privacy_policies) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.face_recognition.similarity_threshold,
+            MediaDeliveryGate::configured_camera_policies(&cfg),
+        )
+    };
+    let state_for_batch = state.clone();
+    let plan_for_batch = plan.clone();
+    let batch_res = tokio::task::spawn_blocking(move || {
+        let load_sample = |event_id: &str| {
+            load_event_face_sample_bytes_from_db_sync(
+                &state_for_batch.db,
+                &state_for_batch.media_dir,
+                &privacy_policies,
+                event_id,
+            )
+        };
+        let backfill_opts = plan_for_batch
+            .backfill_events
+            .then_some((similarity_threshold, &privacy_policies));
+        state_for_batch.face_gallery.enroll_batch(
+            &state_for_batch.db,
+            &state_for_batch.detector,
+            &state_for_batch.media_dir,
+            &plan_for_batch,
+            &load_sample,
+            backfill_opts,
+        )
+    })
+    .await;
+    let outcome = match batch_res {
+        Ok(outcome) => outcome,
+        Err(join_err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "success": false, "message": join_err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let assigned = outcome.assigned_event_ids();
+    for event_id in &assigned {
+        crate::track_lifecycle::EventReviewCoordinator::broadcast_event_and_review_updates(
+            &state, event_id,
+        )
+        .await;
+    }
+
+    Json(json!({
+        "success": !assigned.is_empty(),
+        "name": outcome.canonical_name,
+        "sample_count": outcome.sample_count,
+        "backfilled_events": outcome.backfilled_events,
+        "duplicates_dropped": plan.duplicates_dropped,
+        "assigned_event_ids": assigned,
+        "enrolled_event_ids": outcome.event_ids_with(FaceBatchItemStatus::Enrolled),
+        "labeled_only_event_ids": outcome.event_ids_with(FaceBatchItemStatus::LabeledOnly),
+        "missing_event_ids": outcome.event_ids_with(FaceBatchItemStatus::MissingEvent),
+        "failed_event_ids": outcome.event_ids_with(FaceBatchItemStatus::Failed),
+        "items": outcome.items,
+    }))
+    .into_response()
 }
 
 pub async fn api_face_delete(
@@ -1265,6 +1430,194 @@ cameras:
         assert!(
             redacted_face_rgb.get_pixel(100, 100)[0] < 30,
             "640x360 detect-space full-frame pixel mask must cover the entire 1280x720 high-res snapshot"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn seed_person_event(db: &NinjaDatabase, id: &str, camera: &str, sub_label: Option<&str>) {
+        db.upsert_event(&EventDto {
+            id: id.to_string(),
+            camera: camera.to_string(),
+            label: "person".to_string(),
+            zones: json!([]),
+            start_time: 1_700_000_000.0,
+            end_time: Some(1_700_000_005.0),
+            has_clip: false,
+            has_snapshot: true,
+            plus_id: None,
+            retain_indefinitely: false,
+            sub_label: sub_label.map(str::to_string),
+            top_score: Some(0.9),
+            false_positive: Some(false),
+            box_coords: Some(json!([0.1, 0.1, 0.5, 0.8])),
+            data: json!({ "box": [0.1, 0.1, 0.5, 0.8] }),
+            thumbnail: None,
+            area: None,
+            ratio: None,
+            score: Some(0.9),
+            stationary: false,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn enroll_batch_is_idempotent_resolves_canonical_case_and_skips_missing_events() {
+        let nonce: u64 = rand::random();
+        let tmp_dir = std::env::temp_dir().join(format!("ninjanvr_face_batch_test_{nonce:016x}"));
+        let media_dir = tmp_dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let db = NinjaDatabase::open(tmp_dir.join("ninjanvr.db")).unwrap();
+        let cfg =
+            ninjanvr_config::NinjaConfig::from_yaml_str("cameras: {}\n", PathBuf::new()).unwrap();
+        let detector = AiDetectorEngine::new(&cfg);
+        let catalog = FaceIdentityCatalog::new();
+
+        seed_person_event(&db, "ev_b1", "front_door", None);
+        seed_person_event(&db, "ev_b2", "backyard", Some("Someone"));
+        let sample = encode_image_jpeg(&make_quadrant_test_image(112, 112)).unwrap();
+        let load_sample = |_: &str| sample.clone();
+
+        // Existing "Carol" profile: a lower-case batch request must reuse its canonical casing.
+        catalog
+            .enroll_profile(
+                &db, &detector, &media_dir, "Carol", "seed", &sample, None, None,
+            )
+            .unwrap();
+
+        let plan = crate::face_service::plan_face_batch_assignment(
+            "carol",
+            &[
+                "ev_b1".into(),
+                "ev_b2".into(),
+                "ev_b1".into(),
+                "ev_ghost".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.duplicates_dropped, 1);
+
+        let first = catalog.enroll_batch(&db, &detector, &media_dir, &plan, &load_sample, None);
+        assert_eq!(first.canonical_name, "Carol");
+        assert_eq!(
+            first.assigned_event_ids(),
+            vec!["ev_b1".to_string(), "ev_b2".to_string()]
+        );
+        assert_eq!(
+            first.event_ids_with(FaceBatchItemStatus::MissingEvent),
+            vec!["ev_ghost".to_string()]
+        );
+        assert_eq!(first.sample_count, 3, "seed + ev_b1 + ev_b2");
+        assert_eq!(first.backfilled_events, 0);
+        assert!(media_dir.join("faces/Carol/ev_b1.jpg").is_file());
+        assert!(media_dir.join("clips/faces/Carol/ev_b2.jpg").is_file());
+        for id in ["ev_b1", "ev_b2"] {
+            let ev = db.get_event(id).unwrap().unwrap();
+            assert_eq!(ev["sub_label"].as_str(), Some("Carol"), "{id}");
+        }
+        assert!(db.get_event("ev_ghost").unwrap().is_none());
+
+        // Replaying the identical batch changes nothing: same samples, same labels.
+        let replay = catalog.enroll_batch(&db, &detector, &media_dir, &plan, &load_sample, None);
+        assert_eq!(replay.items, first.items);
+        assert_eq!(replay.sample_count, first.sample_count);
+        let profiles = catalog.list_scoped_profiles(&db, &detector, &media_dir, None);
+        assert_eq!(profiles.len(), 1, "no second profile forked by case");
+        assert_eq!(profiles[0].sample_count, 3);
+
+        // A crop the gallery refuses (oversized) still assigns the label: LabeledOnly.
+        seed_person_event(&db, "ev_b3", "front_door", None);
+        let oversized = vec![0u8; 16 * 1024 * 1024 + 1];
+        let load_oversized = |_: &str| oversized.clone();
+        let labeled_plan =
+            crate::face_service::plan_face_batch_assignment("Carol", &["ev_b3".into()], false)
+                .unwrap();
+        let labeled = catalog.enroll_batch(
+            &db,
+            &detector,
+            &media_dir,
+            &labeled_plan,
+            &load_oversized,
+            None,
+        );
+        assert_eq!(
+            labeled.event_ids_with(FaceBatchItemStatus::LabeledOnly),
+            vec!["ev_b3".to_string()]
+        );
+        assert_eq!(labeled.sample_count, 3, "refused crop adds no sample");
+        assert_eq!(
+            db.get_event("ev_b3").unwrap().unwrap()["sub_label"].as_str(),
+            Some("Carol")
+        );
+        assert!(!media_dir.join("faces/Carol/ev_b3.jpg").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn backfill_only_labels_unlabelled_events_above_threshold() {
+        let nonce: u64 = rand::random();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ninjanvr_face_backfill_test_{nonce:016x}"));
+        let media_dir = tmp_dir.join("media");
+        std::fs::create_dir_all(media_dir.join("clips")).unwrap();
+        let db = NinjaDatabase::open(tmp_dir.join("ninjanvr.db")).unwrap();
+        let cfg =
+            ninjanvr_config::NinjaConfig::from_yaml_str("cameras: {}\n", PathBuf::new()).unwrap();
+        let detector = AiDetectorEngine::new(&cfg);
+        let catalog = FaceIdentityCatalog::new();
+        let policies = BTreeMap::new();
+
+        // Every event shares the same snapshot, so its crop is identical to the enrolled sample.
+        let frame = encode_image_jpeg(&make_quadrant_test_image(200, 200)).unwrap();
+        for (id, sub) in [
+            ("ev_src", None),
+            ("ev_unlabelled", None),
+            ("ev_unknown", Some("unknown")),
+            ("ev_manual", Some("Mallory")),
+        ] {
+            seed_person_event(&db, id, "front_door", sub);
+            std::fs::write(media_dir.join(format!("clips/{id}.jpg")), &frame).unwrap();
+        }
+        let src_sample =
+            load_event_face_sample_bytes_from_db_sync(&db, &media_dir, &policies, "ev_src");
+        catalog
+            .enroll_profile(
+                &db,
+                &detector,
+                &media_dir,
+                "Dave",
+                "ev_src",
+                &src_sample,
+                Some("ev_src"),
+                None,
+            )
+            .unwrap();
+        let faces_dir = catalog.faces_dir(&media_dir);
+
+        // A threshold above any achievable cosine similarity labels nothing.
+        let none = backfill_face_gallery_events_with_db(
+            &db, &detector, &media_dir, &faces_dir, 1.01, &policies, None,
+        );
+        assert_eq!(none, 0);
+        assert!(db.get_event("ev_unlabelled").unwrap().unwrap()["sub_label"].is_null());
+
+        // Identical crops clear a normal threshold; manual labels are never overwritten.
+        let matched = backfill_face_gallery_events_with_db(
+            &db, &detector, &media_dir, &faces_dir, 0.9, &policies, None,
+        );
+        assert_eq!(matched, 2, "ev_unlabelled + ev_unknown");
+        for id in ["ev_unlabelled", "ev_unknown"] {
+            assert_eq!(
+                db.get_event(id).unwrap().unwrap()["sub_label"].as_str(),
+                Some("Dave"),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            db.get_event("ev_manual").unwrap().unwrap()["sub_label"].as_str(),
+            Some("Mallory")
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

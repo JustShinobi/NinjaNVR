@@ -106,6 +106,48 @@ export function normalizeFaceProfileName(raw: string): string {
   return cleaned;
 }
 
+/** Events sent per `POST /api/faces/{name}/enroll_batch` request (server cap: 100). */
+export const FACE_BATCH_CHUNK_SIZE = 25;
+
+/** Splits batch items into request-sized chunks, preserving order. */
+export function chunkFaceBatchItems<T>(items: ReadonlyArray<T>, size: number): T[][] {
+  const step = Number.isFinite(size) && size >= 1 ? Math.floor(size) : 1;
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += step) {
+    chunks.push(items.slice(i, i + step));
+  }
+  return chunks;
+}
+
+export interface FaceBatchEnrollSummary {
+  assignedEventIds: string[];
+  backfilledEvents: number;
+  sampleCount: number;
+}
+
+/**
+ * Parses the `POST /api/faces/{name}/enroll_batch` response, tolerating missing or malformed
+ * fields so a partial payload never marks unassigned events as succeeded.
+ */
+export function parseFaceBatchEnrollResponse(payload: unknown): FaceBatchEnrollSummary {
+  const record =
+    payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+  const rawAssigned = Array.isArray(record.assigned_event_ids)
+    ? record.assigned_event_ids
+    : [];
+  const toCount = (value: unknown): number => {
+    const n = Number(value ?? 0);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  return {
+    assignedEventIds: rawAssigned.filter(
+      (id): id is string => typeof id === "string" && id.trim().length > 0
+    ),
+    backfilledEvents: toCount(record.backfilled_events),
+    sampleCount: toCount(record.sample_count),
+  };
+}
+
 /**
  * Parses `/api/faces` payload into normalized `EnrolledFaceProfileItem[]` and deduplicates by name.
  */
@@ -1383,130 +1425,104 @@ export function createForensicTriageController(
     const enrollInGallery = options.enrollInGallery ?? true;
     const succeededIds: string[] = [];
     const failedIds: string[] = [];
+    const total = normalizedItems.length;
     let totalBackfilled = 0;
-    let lastEnrolledEventId: string | null = null;
-    let backfillRan = false;
+    let completed = 0;
 
-    options.onProgress?.({
-      active: true,
-      completed: 0,
-      total: normalizedItems.length,
-      name: cleanName,
-    });
-
-    try {
-      for (let i = 0; i < normalizedItems.length; i += 1) {
+    const primaryOf = (item: BatchAssignFaceItem): string =>
+      (item.primaryEventId || item.id).trim();
+    const markSucceeded = (item: BatchAssignFaceItem) => {
+      succeededIds.push(item.id);
+      if (!options.isCancelled?.()) {
+        options.onItemSuccess?.(item.id, cleanName);
+      }
+    };
+    // Per-event label path: used when gallery enrollment is disabled, and as the fallback when
+    // the batch endpoint refuses (e.g. camera-restricted operators may label but not enroll).
+    const assignViaSubLabel = async (
+      eventId: string,
+      enrollFace: boolean
+    ): Promise<boolean> => {
+      const res = await fetchFn(
+        `/api/events/${encodeURIComponent(eventId)}/sub_label`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({
+            sub_label: cleanName,
+            sub_label_score: 1.0,
+            enroll_face: enrollFace,
+          }),
+        }
+      ).catch(() => null);
+      return Boolean(res?.ok);
+    };
+    const assignEachViaSubLabel = async (
+      items: ReadonlyArray<BatchAssignFaceItem>,
+      enrollFace: boolean
+    ) => {
+      for (const item of items) {
         if (options.isCancelled?.()) break;
-        const item = normalizedItems[i];
-        const primaryEventId = (item.primaryEventId || item.id).trim();
-        const isLast = i === normalizedItems.length - 1;
-        if (primaryEventId) {
-          let res: Response;
-          if (enrollInGallery) {
-            res = await fetchFn(
-              `/api/faces/${encodeURIComponent(cleanName)}/enroll`,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                credentials: "include",
-                body: JSON.stringify({
-                  event_id: primaryEventId,
-                  assign_sub_label: true,
-                  backfill_events: isLast,
-                }),
-              }
-            );
-            if (res.ok) {
-              lastEnrolledEventId = primaryEventId;
-              if (isLast) {
-                backfillRan = true;
-              }
-            } else {
-              res = await fetchFn(
-                `/api/events/${encodeURIComponent(primaryEventId)}/sub_label`,
-                {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  credentials: "include",
-                  body: JSON.stringify({
-                    sub_label: cleanName,
-                    sub_label_score: 1.0,
-                    enroll_face: true,
-                  }),
-                }
-              );
-            }
-          } else {
-            res = await fetchFn(
-              `/api/events/${encodeURIComponent(primaryEventId)}/sub_label`,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                credentials: "include",
-                body: JSON.stringify({
-                  sub_label: cleanName,
-                  sub_label_score: 1.0,
-                  enroll_face: false,
-                }),
-              }
-            );
-          }
-          if (res.ok) {
-            succeededIds.push(item.id);
-            const data = await res.json().catch(() => null);
-            const bf = Number(
-              (data as Record<string, unknown> | null)?.backfilled_events || 0
-            );
-            if (Number.isFinite(bf) && bf > 0) {
-              totalBackfilled += bf;
-            }
-            if (!options.isCancelled?.()) {
-              options.onItemSuccess?.(item.id, cleanName);
-            }
-          } else {
-            failedIds.push(item.id);
-          }
+        if (await assignViaSubLabel(primaryOf(item), enrollFace)) {
+          markSucceeded(item);
         } else {
           failedIds.push(item.id);
         }
-
-        if (!options.isCancelled?.()) {
-          options.onProgress?.({
-            active: true,
-            completed: i + 1,
-            total: normalizedItems.length,
-            name: cleanName,
-          });
-        }
       }
+    };
 
-      if (
-        enrollInGallery &&
-        lastEnrolledEventId &&
-        !backfillRan &&
-        !options.isCancelled?.()
-      ) {
-        const bfRes = await fetchFn(
-          `/api/faces/${encodeURIComponent(cleanName)}/enroll`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            credentials: "include",
-            body: JSON.stringify({
-              event_id: lastEnrolledEventId,
-              assign_sub_label: true,
-              backfill_events: true,
-            }),
+    options.onProgress?.({ active: true, completed: 0, total, name: cleanName });
+
+    try {
+      const chunks = enrollInGallery
+        ? chunkFaceBatchItems(normalizedItems, FACE_BATCH_CHUNK_SIZE)
+        : normalizedItems.map((item) => [item]);
+      for (let c = 0; c < chunks.length; c += 1) {
+        if (options.isCancelled?.()) break;
+        const chunk = chunks[c];
+        const withEvent = chunk.filter((item) => primaryOf(item).length > 0);
+        for (const item of chunk) {
+          if (!primaryOf(item)) failedIds.push(item.id);
+        }
+
+        if (withEvent.length > 0 && enrollInGallery) {
+          const eventIds = Array.from(new Set(withEvent.map(primaryOf)));
+          const res = await fetchFn(
+            `/api/faces/${encodeURIComponent(cleanName)}/enroll_batch`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              credentials: "include",
+              body: JSON.stringify({
+                event_ids: eventIds,
+                backfill_events: c === chunks.length - 1,
+              }),
+            }
+          ).catch(() => null);
+          if (res?.ok) {
+            const summary = parseFaceBatchEnrollResponse(
+              await res.json().catch(() => null)
+            );
+            totalBackfilled += summary.backfilledEvents;
+            const assigned = new Set(summary.assignedEventIds);
+            for (const item of withEvent) {
+              if (assigned.has(primaryOf(item))) {
+                markSucceeded(item);
+              } else {
+                failedIds.push(item.id);
+              }
+            }
+          } else {
+            await assignEachViaSubLabel(withEvent, true);
           }
-        ).catch(() => null);
-        if (bfRes?.ok) {
-          const bfData = await bfRes.json().catch(() => null);
-          const bf = Number(
-            (bfData as Record<string, unknown> | null)?.backfilled_events || 0
-          );
-          if (Number.isFinite(bf) && bf > 0) {
-            totalBackfilled += bf;
-          }
+        } else if (withEvent.length > 0) {
+          await assignEachViaSubLabel(withEvent, false);
+        }
+
+        completed += chunk.length;
+        if (!options.isCancelled?.()) {
+          options.onProgress?.({ active: true, completed, total, name: cleanName });
         }
       }
 

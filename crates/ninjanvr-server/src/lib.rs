@@ -10,6 +10,7 @@ pub mod dataset_catalog;
 pub mod detector_manager;
 pub mod export_jobs;
 pub mod face_gallery;
+pub mod face_service;
 pub mod federation_routes;
 pub mod live_gateway;
 pub mod mcp_routes;
@@ -594,6 +595,7 @@ pub fn build_router_with_auth(state: AppState, enforce_auth: bool) -> Router {
         .route("/faces", get(api_faces_list))
         .route("/faces/{name}", delete(api_face_delete))
         .route("/faces/{name}/enroll", post(api_face_enroll))
+        .route("/faces/{name}/enroll_batch", post(api_face_enroll_batch))
         .fallback(|| async {
             (
                 StatusCode::NOT_FOUND,
