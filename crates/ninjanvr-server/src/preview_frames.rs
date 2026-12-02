@@ -232,9 +232,13 @@ impl PreviewFrameStore {
         spread_evenly(&hits, limit)
     }
 
-    /// Rebuilds the index from disk (startup) and removes stray temp files.
+    /// Rebuilds the index from regular files (startup) and removes stray temp files,
+    /// rejecting symlinks at the preview root, camera directory, and frame levels.
     pub fn load_from_disk(&self) -> usize {
         let mut loaded = 0;
+        if !std::fs::symlink_metadata(&self.root).is_ok_and(|m| m.file_type().is_dir()) {
+            return 0;
+        }
         let Ok(cams) = std::fs::read_dir(&self.root) else {
             return 0;
         };
@@ -252,6 +256,9 @@ impl PreviewFrameStore {
             };
             let set = fresh.entry(name).or_default();
             for f in files.flatten() {
+                if !std::fs::symlink_metadata(f.path()).is_ok_and(|m| m.file_type().is_file()) {
+                    continue;
+                }
                 let fname = f.file_name().to_string_lossy().into_owned();
                 if fname.starts_with('.') && fname.ends_with(".tmp") {
                     let _ = std::fs::remove_file(f.path());
@@ -542,6 +549,46 @@ mod tests {
         assert_eq!(spread_evenly(&items, 1), vec![50]);
         assert!(spread_evenly(&items, 0).is_empty());
         assert!(spread_evenly(&[], 4).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_disk_rejects_symlinked_root_without_removing_external_temp_files() {
+        let media = tmp_root("symlink-root");
+        let store = PreviewFrameStore::new(&media);
+        let outside = media.join("outside");
+        std::fs::create_dir_all(outside.join("sala")).unwrap();
+        std::fs::create_dir_all(store.root().parent().unwrap()).unwrap();
+        std::fs::write(outside.join("sala/1000.jpg"), b"external frame").unwrap();
+        let temp_path = outside.join("sala/.1000.tmp");
+        std::fs::write(&temp_path, b"external temp").unwrap();
+        std::os::unix::fs::symlink(&outside, store.root()).unwrap();
+
+        assert_eq!(store.load_from_disk(), 0);
+        assert!(!store.contains("sala", 1000));
+        assert_eq!(std::fs::read(&temp_path).unwrap(), b"external temp");
+        std::fs::remove_dir_all(&media).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_disk_indexes_only_regular_frames_and_preserves_temp_directories() {
+        let media = tmp_root("nonregular-frames");
+        let store = PreviewFrameStore::new(&media);
+        store.write_frame("sala", 1000, b"frame").unwrap();
+        let dir = store.root().join("sala");
+        std::fs::create_dir(dir.join("2000.jpg")).unwrap();
+        std::os::unix::fs::symlink(dir.join("1000.jpg"), dir.join("3000.jpg")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing.jpg"), dir.join("4000.jpg")).unwrap();
+        std::fs::create_dir(dir.join(".5000.tmp")).unwrap();
+        std::fs::write(dir.join(".6000.tmp"), b"stale temp").unwrap();
+
+        let reloaded = PreviewFrameStore::new(&media);
+        assert_eq!(reloaded.load_from_disk(), 1);
+        assert_eq!(reloaded.range("sala", 0, u64::MAX, 16), vec![1000]);
+        assert!(dir.join(".5000.tmp").is_dir());
+        assert!(!dir.join(".6000.tmp").exists());
+        std::fs::remove_dir_all(&media).unwrap();
     }
 
     #[test]
