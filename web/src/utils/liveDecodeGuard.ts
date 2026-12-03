@@ -13,7 +13,11 @@
 export const LIVE_DECODE_OFFSCREEN_GRACE_MS = 3_000;
 /** Grace before a background tab stops decoding (absorbs quick tab switches). */
 export const LIVE_DECODE_HIDDEN_TAB_GRACE_MS = 30_000;
-/** Pre-warm band so a tile reconnects slightly before it scrolls into view. */
+/**
+ * Pre-warm band so a tile reconnects slightly before it scrolls into view. It extends the
+ * top-level viewport only: an intermediate scroll container (e.g. `.nvr-main` on narrow layouts)
+ * still clips without margin, so there a tile reconnects as it becomes visible.
+ */
 export const LIVE_DECODE_VIEWPORT_ROOT_MARGIN = "200px 0px";
 
 export interface LiveDecodeGuardSignals {
@@ -34,31 +38,6 @@ function sanitizeGraceMs(value: number | undefined, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
     ? Math.floor(value)
     : fallback;
-}
-
-/**
- * Returns `null` when the tile must keep decoding, otherwise the delay (ms) after which it should
- * be suspended. When several reasons apply, the shortest grace wins.
- */
-export function resolveLiveDecodeSuspendDelayMs(
-  signals: LiveDecodeGuardSignals,
-  grace: Partial<LiveDecodeGuardGrace> = {}
-): number | null {
-  if (signals.pinned) return null;
-  const offscreenGraceMs = sanitizeGraceMs(
-    grace.offscreenGraceMs,
-    LIVE_DECODE_OFFSCREEN_GRACE_MS
-  );
-  const hiddenTabGraceMs = sanitizeGraceMs(
-    grace.hiddenTabGraceMs,
-    LIVE_DECODE_HIDDEN_TAB_GRACE_MS
-  );
-  let delay: number | null = null;
-  if (!signals.inViewport) delay = offscreenGraceMs;
-  if (!signals.documentVisible) {
-    delay = delay === null ? hiddenTabGraceMs : Math.min(delay, hiddenTabGraceMs);
-  }
-  return delay;
 }
 
 export interface LiveDecodeGuardTimers {
@@ -83,14 +62,17 @@ export interface LiveDecodeGuardOptions extends Partial<LiveDecodeGuardGrace> {
 export interface LiveDecodeGuard {
   update: (next: Partial<LiveDecodeGuardSignals>) => void;
   isSuspended: () => boolean;
-  getSignals: () => LiveDecodeGuardSignals;
   dispose: () => void;
 }
 
 const defaultTimers: LiveDecodeGuardTimers = {
   setTimeout: (cb, ms) => globalThis.setTimeout(cb, ms) as unknown as number,
   clearTimeout: (id) => globalThis.clearTimeout(id),
-  now: () => Date.now(),
+  // Monotonic clock: wall-clock jumps (NTP, system sleep) must not distort grace deadlines.
+  now: () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now(),
 };
 
 export function createLiveDecodeGuard(options: LiveDecodeGuardOptions): LiveDecodeGuard {
@@ -182,7 +164,6 @@ export function createLiveDecodeGuard(options: LiveDecodeGuardOptions): LiveDeco
       evaluate();
     },
     isSuspended: () => suspended,
-    getSignals: () => ({ ...signals }),
     dispose: () => {
       disposed = true;
       clearPending();

@@ -1373,7 +1373,13 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
   const [outgoingSlot, setOutgoingSlot] = useState<VideoSlotIndex | null>(null);
   const [mseReady, setMseReady] = useState(false);
   const [streamDisconnected, setStreamDisconnected] = useState(false);
-  const [decodeSuspended, setDecodeSuspended] = useState(false);
+  // With IntersectionObserver the controller starts parked until the first entry arrives, so the
+  // first commit must already say so (no premature poster probe, truthful data-live-decode).
+  const [decodeSuspended, setDecodeSuspended] = useState<boolean>(
+    () =>
+      typeof window !== "undefined" &&
+      typeof window.IntersectionObserver === "function"
+  );
   const decodeGuardRef = useRef<LiveDecodeGuard | null>(null);
   const decodePinnedRef = useRef<boolean>(false);
   const [headerLastSeenTs, setHeaderLastSeenTs] = useState<number>(0);
@@ -1641,11 +1647,17 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
         ctrl.scheduleReconnect(true);
       }
     };
+    // One handler, fixed order: recover a still-live stream first (a no-op while parked), then
+    // let the viewport guard resume a parked one or arm its hidden-tab grace. The reverse order
+    // would resume and immediately recycle the fresh connection (`mseReady` is still false).
     const onVisibilityChange = () => {
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
-        return;
+      if (typeof document === "undefined") return;
+      if (document.visibilityState === "visible") {
+        sessionControllerRef.current?.recoverIfStalled(desiredStreamSrcRef.current);
       }
-      sessionControllerRef.current?.recoverIfStalled(desiredStreamSrcRef.current);
+      decodeGuardRef.current?.update({
+        documentVisible: document.visibilityState !== "hidden",
+      });
     };
     window.addEventListener("online", onNetworkOnline);
     if (typeof document !== "undefined") {
@@ -1656,22 +1668,6 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
-    };
-  }, []);
-
-  // Tab visibility feeds the viewport guard. Registered after the recovery listener above so a
-  // tab wake first lets `recoverIfStalled` act on a still-live stream (it is a no-op while
-  // parked) and only then resumes a parked one, instead of resuming and immediately recycling it.
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const onVisibilityChange = () => {
-      decodeGuardRef.current?.update({
-        documentVisible: document.visibilityState !== "hidden",
-      });
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, []);
 
@@ -1716,8 +1712,8 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
     pushToTalkMode ?? pttCap.mode ?? "webrtc";
   const effectiveLiveMuted =
     pttState === "talking" || pttState === "connecting" ? false : resolvedMutedProp;
-  // An audible tile or an active push-to-talk session keeps decoding even when unseen.
-  const decodePinned = !effectiveLiveMuted || pttState !== "idle";
+  // An audible tile (including an active push-to-talk session) keeps decoding even when unseen.
+  const decodePinned = !effectiveLiveMuted;
   decodePinnedRef.current = decodePinned;
 
   useEffect(() => {

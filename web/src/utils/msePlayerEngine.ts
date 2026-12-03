@@ -1092,6 +1092,7 @@ export class MseDualSlotSessionController {
     streamOrWsUrl: string,
     sessionId?: number
   ): void {
+    if (this.suspended) return;
     this.cleanedUp = false;
     const resolvedSessionId =
       sessionId ?? this.slotMachine.getState().slots[slot].sessionId;

@@ -3,7 +3,6 @@ import {
   LIVE_DECODE_HIDDEN_TAB_GRACE_MS,
   LIVE_DECODE_OFFSCREEN_GRACE_MS,
   createLiveDecodeGuard,
-  resolveLiveDecodeSuspendDelayMs,
   type LiveDecodeGuardSignals,
   type LiveDecodeGuardTimers,
 } from "../utils/liveDecodeGuard";
@@ -68,38 +67,48 @@ function setup(initialSignals: LiveDecodeGuardSignals = visible, initiallySuspen
   return { clock, calls, guard };
 }
 
-describe("resolveLiveDecodeSuspendDelayMs", () => {
-  test("visible or pinned tiles keep decoding", () => {
-    expect(resolveLiveDecodeSuspendDelayMs(visible)).toBeNull();
-    expect(
-      resolveLiveDecodeSuspendDelayMs({ inViewport: false, documentVisible: false, pinned: true })
-    ).toBeNull();
-  });
-
-  test("off-screen and hidden-tab tiles get their grace, and the shortest wins", () => {
-    expect(resolveLiveDecodeSuspendDelayMs({ ...visible, inViewport: false })).toBe(
-      LIVE_DECODE_OFFSCREEN_GRACE_MS
-    );
-    expect(resolveLiveDecodeSuspendDelayMs({ ...visible, documentVisible: false })).toBe(
-      LIVE_DECODE_HIDDEN_TAB_GRACE_MS
-    );
-    expect(
-      resolveLiveDecodeSuspendDelayMs({ inViewport: false, documentVisible: false, pinned: false })
-    ).toBe(Math.min(LIVE_DECODE_OFFSCREEN_GRACE_MS, LIVE_DECODE_HIDDEN_TAB_GRACE_MS));
-  });
-
-  test("invalid grace overrides fall back to defaults", () => {
-    const offscreen = { ...visible, inViewport: false };
-    expect(resolveLiveDecodeSuspendDelayMs(offscreen, { offscreenGraceMs: Number.NaN })).toBe(
-      LIVE_DECODE_OFFSCREEN_GRACE_MS
-    );
-    expect(resolveLiveDecodeSuspendDelayMs(offscreen, { offscreenGraceMs: -5 })).toBe(
-      LIVE_DECODE_OFFSCREEN_GRACE_MS
-    );
-  });
-});
-
 describe("createLiveDecodeGuard", () => {
+  test("visible tiles keep decoding indefinitely", () => {
+    const { clock, calls } = setup();
+    clock.advance(LIVE_DECODE_HIDDEN_TAB_GRACE_MS * 10);
+    expect(calls).toEqual([]);
+    expect(clock.pending.size).toBe(0);
+  });
+
+  test("invalid grace overrides fall back to the defaults", () => {
+    for (const offscreenGraceMs of [Number.NaN, -5, Number.POSITIVE_INFINITY]) {
+      const clock = createFakeClock();
+      const calls: string[] = [];
+      const guard = createLiveDecodeGuard({
+        initialSignals: visible,
+        offscreenGraceMs,
+        timers: clock.timers,
+        onSuspend: () => calls.push("suspend"),
+        onResume: () => calls.push("resume"),
+      });
+      guard.update({ inViewport: false });
+      clock.advance(LIVE_DECODE_OFFSCREEN_GRACE_MS - 1);
+      expect(calls).toEqual([]);
+      clock.advance(1);
+      expect(calls).toEqual(["suspend"]);
+    }
+  });
+
+  test("custom grace overrides are honoured", () => {
+    const clock = createFakeClock();
+    const calls: string[] = [];
+    const guard = createLiveDecodeGuard({
+      initialSignals: visible,
+      offscreenGraceMs: 0,
+      timers: clock.timers,
+      onSuspend: () => calls.push("suspend"),
+      onResume: () => calls.push("resume"),
+    });
+    guard.update({ inViewport: false });
+    clock.advance(0);
+    expect(calls).toEqual(["suspend"]);
+  });
+
   test("a tile that leaves the viewport is suspended only after the off-screen grace", () => {
     const { clock, calls, guard } = setup();
     guard.update({ inViewport: false });
