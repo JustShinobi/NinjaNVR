@@ -1,10 +1,14 @@
 //! Guest share-link persistence (`share_link` table).
 //!
-//! Every read path that decides whether a link may be served is fail-closed:
-//! rows whose `revoked`, `expires_at`, `access_count`, or `max_views` columns
-//! carry a non-numeric SQLite storage class (legacy or corrupted rows) are
-//! treated as inactive, and non-finite timestamps are rejected before any SQL
-//! runs.
+//! Serving checks are fail-closed: non-finite timestamps are rejected before
+//! any SQL runs, and rows whose `revoked` or `expires_at` columns carry a
+//! non-numeric SQLite storage class (legacy or corrupted rows) are treated as
+//! inactive. The view limit (`access_count` / `max_views`, with the same
+//! storage-class guard) is enforced by `record_share_link_access`,
+//! `has_active_share_links_for_target`, and the cleanup-target listing;
+//! `is_share_link_active`, `touch_share_link_last_accessed`, and
+//! `has_recently_accessed_share_links_for_target` check only revocation and
+//! expiry so an already-granted playback session can finish.
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
@@ -585,10 +589,11 @@ mod tests {
     }
 
     #[test]
-    fn numeric_text_written_by_legacy_clients_is_coerced_by_column_affinity() {
+    fn numeric_text_bound_by_external_writers_is_coerced_by_column_affinity() {
         let db = mem_db();
-        // Older writers bound every value as TEXT. REAL/INTEGER column affinity
-        // converts well-formed numerals on write, so these rows must stay servable.
+        // Writers that bind values as TEXT (manual SQL, import tools) rely on
+        // REAL/INTEGER column affinity converting well-formed numerals on write,
+        // so these rows must stay servable.
         db.execute_batch(
             "INSERT INTO share_link (id, kind, target_id, created_by, created_at, expires_at, revoked, access_count, max_views)
              VALUES ('sl_legacy', 'event', 't_legacy', 'op', '1000', '5000', '0', '1', '3');",
@@ -717,26 +722,38 @@ mod tests {
         )));
         let db = NinjaDatabase::open(&path.0).unwrap();
         assert!(db.read_pool_size() > 0);
+
+        // Check out every pooled WAL reader at once (the pool is LIFO, so
+        // sequential public calls would keep reusing a single connection) and
+        // assert each one observes the state committed by the writer.
+        let assert_all_readers_see = |access_count: i64, revoked: i64| {
+            let readers: Vec<_> = (0..db.read_pool_size()).map(|_| db.read_conn()).collect();
+            for reader in &readers {
+                let row: (i64, i64) = reader
+                    .query_row(
+                        "SELECT access_count, revoked FROM share_link WHERE id = 'sl_p'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(row, (access_count, revoked));
+            }
+        };
+
         insert(&db, "sl_p", "t_p", NOW + 60.0, Some(2));
-        // Reads go through the WAL read pool; each must see the latest committed write.
-        for _ in 0..db.read_pool_size() * 2 {
-            assert!(db.is_share_link_active("sl_p", NOW).unwrap());
-        }
+        assert_all_readers_see(0, 0);
+        assert!(db.is_share_link_active("sl_p", NOW).unwrap());
+
         assert!(db.record_share_link_access("sl_p", NOW + 1.0).unwrap());
         assert!(db.record_share_link_access("sl_p", NOW + 2.0).unwrap());
-        for _ in 0..db.read_pool_size() * 2 {
-            assert!(
-                !db.has_active_share_links_for_target("t_p", NOW + 3.0)
-                    .unwrap()
-            );
-            assert_eq!(
-                db.get_share_link("sl_p").unwrap().unwrap()["access_count"],
-                2
-            );
-        }
+        assert_all_readers_see(2, 0);
+        assert!(
+            !db.has_active_share_links_for_target("t_p", NOW + 3.0)
+                .unwrap()
+        );
+
         assert!(db.revoke_share_link("sl_p").unwrap());
-        for _ in 0..db.read_pool_size() * 2 {
-            assert!(db.is_share_link_revoked("sl_p").unwrap());
-        }
+        assert_all_readers_see(2, 1);
+        assert!(db.is_share_link_revoked("sl_p").unwrap());
     }
 }
