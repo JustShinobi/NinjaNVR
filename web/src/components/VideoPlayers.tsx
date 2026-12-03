@@ -30,6 +30,11 @@ import {
   VideoSlotIndex,
 } from "../utils/msePlayerEngine";
 import { resolveVodSeekAction } from "../utils/archivePlayback";
+import {
+  LIVE_DECODE_VIEWPORT_ROOT_MARGIN,
+  createLiveDecodeGuard,
+  type LiveDecodeGuard,
+} from "../utils/liveDecodeGuard";
 import type { TrimScrubChannel } from "../utils/exportClipFlow";
 import type { DisplayedMediaInfo, DisplayedStreamVariant } from "../utils/liveTileHud";
 
@@ -1368,6 +1373,9 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
   const [outgoingSlot, setOutgoingSlot] = useState<VideoSlotIndex | null>(null);
   const [mseReady, setMseReady] = useState(false);
   const [streamDisconnected, setStreamDisconnected] = useState(false);
+  const [decodeSuspended, setDecodeSuspended] = useState(false);
+  const decodeGuardRef = useRef<LiveDecodeGuard | null>(null);
+  const decodePinnedRef = useRef<boolean>(false);
   const [headerLastSeenTs, setHeaderLastSeenTs] = useState<number>(0);
   const [posterTick, setPosterTick] = useState(() => Date.now());
   const lastProbedFrameTsRef = useRef<number>(0);
@@ -1423,6 +1431,7 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
         setOutgoingSlot(snap.outgoingSlot);
         setMseReady(snap.mseReady);
         setStreamDisconnected(snap.streamDisconnected);
+        setDecodeSuspended(snap.suspended);
         reportDisplayedMediaRef.current();
       },
     });
@@ -1520,9 +1529,10 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
     return () => ro.disconnect();
   }, [updateOverlayGeometry]);
 
-  // Periodic fallback snapshot refresh when MSE is still handshaking or camera is offline
+  // Periodic fallback snapshot refresh when MSE is still handshaking or camera is offline.
+  // A tile parked by the viewport guard is unseen, so it does not poll either.
   useEffect(() => {
-    if (mseReady) return;
+    if (mseReady || decodeSuspended) return;
     const probeLatestFrame = () => {
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
         return;
@@ -1555,7 +1565,55 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
     probeLatestFrame();
     const timer = window.setInterval(probeLatestFrame, 2000);
     return () => window.clearInterval(timer);
-  }, [realCamera, mseReady]);
+  }, [realCamera, mseReady, decodeSuspended]);
+
+  // Viewport guard: the tile stays mounted (persistent stage), but its go2rtc WebSocket and MSE
+  // decoder are parked while it is outside the viewport (scrolled away, dock overflow with
+  // `display: none`). Declared before the connect effect so that, when IntersectionObserver is
+  // available, the controller starts parked and off-screen tiles never open a stream at mount.
+  useEffect(() => {
+    const ctrl = sessionControllerRef.current;
+    const el = containerRef.current;
+    if (!ctrl) return;
+    const observerSupported =
+      typeof window !== "undefined" &&
+      typeof window.IntersectionObserver === "function" &&
+      el !== null;
+    if (observerSupported) {
+      ctrl.suspend();
+    }
+    const guard = createLiveDecodeGuard({
+      initialSignals: {
+        // Without IntersectionObserver, fail open: treat the tile as visible.
+        inViewport: !observerSupported,
+        documentVisible:
+          typeof document === "undefined" || document.visibilityState !== "hidden",
+        pinned: decodePinnedRef.current,
+      },
+      initiallySuspended: observerSupported,
+      onSuspend: () => sessionControllerRef.current?.suspend(),
+      onResume: () => sessionControllerRef.current?.resume(),
+    });
+    decodeGuardRef.current = guard;
+    let observer: IntersectionObserver | null = null;
+    if (observerSupported && el) {
+      observer = new window.IntersectionObserver(
+        (entries) => {
+          const entry = entries[entries.length - 1];
+          if (entry) guard.update({ inViewport: entry.isIntersecting });
+        },
+        { rootMargin: LIVE_DECODE_VIEWPORT_ROOT_MARGIN, threshold: 0 }
+      );
+      observer.observe(el);
+    }
+    return () => {
+      observer?.disconnect();
+      guard.dispose();
+      if (decodeGuardRef.current === guard) decodeGuardRef.current = null;
+      // No resume() here: this effect only tears down on unmount, where `cleanupAll()` releases
+      // the decoders and clears the parked flag without opening a throwaway WebSocket.
+    };
+  }, []);
 
   // Double-buffered ping-pong transition when realCamera or desiredStreamSrc changes
   useEffect(() => {
@@ -1601,6 +1659,22 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
     };
   }, []);
 
+  // Tab visibility feeds the viewport guard. Registered after the recovery listener above so a
+  // tab wake first lets `recoverIfStalled` act on a still-live stream (it is a no-op while
+  // parked) and only then resumes a parked one, instead of resuming and immediately recycling it.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => {
+      decodeGuardRef.current?.update({
+        documentVisible: document.visibilityState !== "hidden",
+      });
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
+
   // Capture live GPU-decoded frame into LiveFrameBridge and release decoders on unmount
   useEffect(() => {
     unmountedRef.current = false;
@@ -1642,6 +1716,13 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
     pushToTalkMode ?? pttCap.mode ?? "webrtc";
   const effectiveLiveMuted =
     pttState === "talking" || pttState === "connecting" ? false : resolvedMutedProp;
+  // An audible tile or an active push-to-talk session keeps decoding even when unseen.
+  const decodePinned = !effectiveLiveMuted || pttState !== "idle";
+  decodePinnedRef.current = decodePinned;
+
+  useEffect(() => {
+    decodeGuardRef.current?.update({ pinned: decodePinned });
+  }, [decodePinned]);
 
   useEffect(() => {
     syncDualSlotVideoMuteState(
@@ -1656,6 +1737,7 @@ export const LiveMsePlayer: React.FC<LiveMsePlayerProps> = ({
   return (
     <div
       ref={containerRef}
+      data-live-decode={decodeSuspended ? "suspended" : "active"}
       style={{
         position: "relative",
         width: "100%",
