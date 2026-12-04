@@ -848,8 +848,11 @@ fn parse_sample_table(
     }
 
     // 4. Parse stss (sync samples / keyframes)
-    let mut sync_flags = vec![handler_type != b"vide"; sample_count];
-    if let Some(stss) = find_box(stbl_boxes, b"stss")
+    let stss = find_box(stbl_boxes, b"stss");
+    // ISO-BMFF defines every sample as sync when the optional stss box is absent.
+    // An explicitly empty (or truncated) table must not receive that default.
+    let mut sync_flags = vec![handler_type != b"vide" || stss.is_none(); sample_count];
+    if let Some(stss) = stss
         && stss.len() >= 8
     {
         let entry_count = u32::from_be_bytes([stss[4], stss[5], stss[6], stss[7]]) as usize;
@@ -866,8 +869,6 @@ fn parse_sample_table(
                 sync_flags[sample_num - 1] = true;
             }
         }
-    } else if handler_type == b"vide" && !sync_flags.is_empty() {
-        sync_flags[0] = true;
     }
 
     // 5. Parse stco / co64 (chunk offsets) and stsc (sample-to-chunk)
@@ -1222,6 +1223,87 @@ pub fn build_media_segment_m4s(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sync_sample_fixture(sync_samples: Option<&[u32]>) -> Vec<u8> {
+        let ftyp = make_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+        let mdat = make_box(b"mdat", &[0x65; 12]);
+        let mut tkhd_body = vec![0; 80];
+        tkhd_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+        let mut mdhd_body = vec![0; 20];
+        mdhd_body[8..12].copy_from_slice(&90_000u32.to_be_bytes());
+        let mut hdlr_body = vec![0; 20];
+        hdlr_body[4..8].copy_from_slice(b"vide");
+        let mut stbl = Vec::new();
+        // Three fixed-size samples in one chunk, each lasting 3,000 ticks.
+        for (kind, fields) in [
+            (b"stsz", vec![4u32, 3]),
+            (b"stts", vec![1, 3, 3_000]),
+            (b"stsc", vec![1, 1, 3, 1]),
+            (b"stco", vec![1, (ftyp.len() + 8) as u32]),
+        ] {
+            let body: Vec<_> = fields.iter().flat_map(|v| v.to_be_bytes()).collect();
+            stbl.extend_from_slice(&make_full_box(kind, 0, 0, &body));
+        }
+        stbl.extend_from_slice(&make_full_box(b"stsd", 0, 0, &1u32.to_be_bytes()));
+        if let Some(entries) = sync_samples {
+            let mut body = (entries.len() as u32).to_be_bytes().to_vec();
+            for entry in entries {
+                body.extend_from_slice(&entry.to_be_bytes());
+            }
+            stbl.extend_from_slice(&make_full_box(b"stss", 0, 0, &body));
+        }
+        let minf = make_box(b"minf", &make_box(b"stbl", &stbl));
+        let mdia = make_box(
+            b"mdia",
+            &[
+                make_full_box(b"mdhd", 0, 0, &mdhd_body),
+                make_full_box(b"hdlr", 0, 0, &hdlr_body),
+                minf,
+            ]
+            .concat(),
+        );
+        let trak = make_box(
+            b"trak",
+            &[make_full_box(b"tkhd", 0, 3, &tkhd_body), mdia].concat(),
+        );
+        let moov = make_box(
+            b"moov",
+            &[make_full_box(b"mvhd", 0, 0, &[0; 96]), trak].concat(),
+        );
+        [ftyp, mdat, moov].concat()
+    }
+
+    #[test]
+    fn remux_preserves_sync_samples_for_absent_explicit_and_empty_stss() {
+        let cases: [(Option<&[u32]>, [u32; 3]); 3] = [
+            (None, [0x0200_0000; 3]),
+            (Some(&[1, 3]), [0x0200_0000, 0x0101_0000, 0x0200_0000]),
+            (Some(&[]), [0x0101_0000; 3]),
+        ];
+        for (idx, (sync_samples, expected_flags)) in cases.into_iter().enumerate() {
+            let path = std::env::temp_dir().join(format!(
+                "ninjanvr-vod-sync-samples-{}-{idx}.mp4",
+                std::process::id()
+            ));
+            std::fs::write(&path, sync_sample_fixture(sync_samples)).unwrap();
+            let result = build_media_segment_m4s(&path, 1, 0.0);
+            std::fs::remove_file(&path).unwrap();
+            let fragment = result.unwrap();
+            let boxes = iter_boxes(&fragment);
+            let moof = iter_boxes(find_box(&boxes, b"moof").unwrap());
+            let traf = iter_boxes(find_box(&moof, b"traf").unwrap());
+            let trun = find_box(&traf, b"trun").unwrap();
+            assert_eq!(u32::from_be_bytes(trun[4..8].try_into().unwrap()), 3);
+            let flags: Vec<_> = trun[12..]
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .map(|sample| u32::from_be_bytes(sample[8..12].try_into().unwrap()))
+                .collect();
+            assert_eq!(flags, expected_flags, "stss entries: {sync_samples:?}");
+            assert_eq!(find_box(&boxes, b"mdat").unwrap(), &[0x65; 12]);
+        }
+    }
 
     #[test]
     fn master_and_media_playlists_include_discontinuity_on_gap() {
