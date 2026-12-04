@@ -3369,6 +3369,16 @@ impl AiDetectorEngine {
 pub const FACE_EMBEDDING_DIM: usize = 512;
 pub const DEFAULT_FACE_SIMILARITY_THRESHOLD: f32 = 0.68;
 
+/// Resolves the cosine-similarity threshold actually applied by face matching: non-finite or
+/// non-positive configured values fall back to [`DEFAULT_FACE_SIMILARITY_THRESHOLD`].
+pub fn effective_face_similarity_threshold(configured: f32) -> f32 {
+    if configured.is_finite() && configured > 0.0 {
+        configured
+    } else {
+        DEFAULT_FACE_SIMILARITY_THRESHOLD
+    }
+}
+
 /// L2-normalizes an embedding slice in-place so `||vec||_2 == 1.0`.
 /// Leaves zero vectors unchanged without producing `NaN`.
 pub fn l2_normalize_embedding(vec: &mut [f32]) {
@@ -4138,11 +4148,7 @@ impl FaceGallery {
             return None;
         }
         let norm_query = l2_normalized(query_embedding.to_vec());
-        let thresh = if similarity_threshold.is_finite() && similarity_threshold > 0.0 {
-            similarity_threshold
-        } else {
-            DEFAULT_FACE_SIMILARITY_THRESHOLD
-        };
+        let thresh = effective_face_similarity_threshold(similarity_threshold);
 
         let mut best_name: Option<String> = None;
         let mut max_sim = -1.0f32;

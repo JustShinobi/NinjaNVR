@@ -58,6 +58,12 @@ import {
   resolveReviewThumbUrl,
   shouldApplyReviewMutationResult,
 } from "../utils/forensicTriage";
+import {
+  buildReviewFaceBatchItems,
+  resolveFaceAssignmentIntent,
+  resolveFaceBatchTargetIds,
+  reviewDetectionEventIds,
+} from "../utils/faceAssignment";
 
 export type {
   BatchFaceProgress,
@@ -409,30 +415,16 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
 
   const handleAssignReviewFace = async (overrideName?: string | null) => {
     const raw = overrideName !== undefined ? overrideName : reviewFaceDraft;
-    const clean =
-      raw && raw.trim().length > 0
-        ? normalizeFaceProfileName(raw) || null
-        : null;
-    if (raw && raw.trim().length > 0 && !clean) return;
-    if (selectedBatchReviewIds.length > 0 && clean) {
-      await handleBatchAssignReviewFace(clean);
+    const intent = resolveFaceAssignmentIntent(raw, selectedBatchReviewIds.length);
+    if (intent.kind === "invalid") return;
+    if (intent.kind === "batch-assign") {
+      await handleBatchAssignReviewFace(intent.name);
       return;
     }
-    if (selectedBatchReviewIds.length > 0 && clean === null) {
+    if (intent.kind === "batch-clear") {
       const targetRevIds = [...selectedBatchReviewIds];
-      const batchItems = targetRevIds.map((rid) => {
-        const revObj = reviews.find((r) => r.id === rid);
-        const allDets = (revObj?.data?.detections || [])
-          .map((d) => d.trim())
-          .filter((d) => d.length > 0);
-        return {
-          id: rid,
-          primaryEventId: allDets[0] || rid,
-          detectionEventIds: allDets.length > 0 ? allDets : [rid],
-        };
-      });
       await triageController.batchAssignFaceSubLabel({
-        items: batchItems,
+        items: buildReviewFaceBatchItems(targetRevIds, reviews),
         rawName: null,
         isCancelled: () => !isMountedRef.current,
         onItemSuccess: (rid) => {
@@ -456,17 +448,15 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
     if (!activeReview) return;
     const targetReview = activeReview;
     const targetId = targetReview.id;
-    const allDets = (targetReview.data?.detections || [])
-      .map((d) => d.trim())
-      .filter((d) => d.length > 0);
-    const detId = (allDets[0] || targetId).trim();
+    const detectionEventIds = reviewDetectionEventIds(targetReview, targetId);
+    const detId = detectionEventIds[0].trim();
     if (!detId) return;
     triageController.setActiveTarget("review", targetId);
     try {
       const result = await triageController.assignFaceSubLabel({
         primaryEventId: detId,
-        detectionEventIds: allDets.length > 1 ? allDets : [detId],
-        rawName: clean,
+        detectionEventIds,
+        rawName: intent.name,
         targetKind: "review",
         targetId,
         getActiveTargetId: () => activeReviewIdRef.current,
@@ -495,30 +485,16 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
     }
   };
 
-  const handleEnrollReviewFace = async () => {
-    await handleAssignReviewFace();
-  };
-
   const handleBatchAssignReviewFace = async (overrideName?: string) => {
     const raw = overrideName !== undefined ? overrideName : reviewFaceDraft;
     const cleanName = normalizeFaceProfileName(raw || "");
     if (!cleanName) return;
-    const targetRevIds =
-      selectedBatchReviewIds.length > 0
-        ? selectedBatchReviewIds
-        : activeReview
-        ? [activeReview.id]
-        : [];
+    const targetRevIds = resolveFaceBatchTargetIds(selectedBatchReviewIds, activeReview?.id);
     if (targetRevIds.length === 0) return;
     setReviewFaceDraft(cleanName);
     try {
-      const batchItems = targetRevIds.map((rid) => {
-        const revObj = reviews.find((r) => r.id === rid);
-        const detId = (revObj?.data?.detections?.[0] || rid).trim();
-        return { id: rid, primaryEventId: detId };
-      });
       await triageController.batchAssignFaceSubLabel({
-        items: batchItems,
+        items: buildReviewFaceBatchItems(targetRevIds, reviews),
         rawName: cleanName,
         isCancelled: () => !isMountedRef.current,
         onProgress: (progress) => setBatchReviewFaceProgress(progress),

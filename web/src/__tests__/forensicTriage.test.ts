@@ -2,15 +2,18 @@ import { describe, expect, test } from "bun:test";
 import {
   BatchFaceProgress,
   EXPLORE_PRESETS_STORAGE_KEY,
+  FACE_BATCH_CHUNK_SIZE,
   REVIEW_PRESETS_STORAGE_KEY,
   applyEventSubLabelUpdate,
   applyReviewSubLabelUpdate,
+  chunkFaceBatchItems,
   clearFaceProfileFromEvents,
   clearFaceProfileFromReviews,
   computeReviewPlaybackWindow,
   createForensicTriageController,
   matchesLicensePlateFilter,
   normalizeForensicLicensePlate,
+  parseFaceBatchEnrollResponse,
   parseSavedExplorePresets,
   parseSavedReviewPresets,
   resolveNextBriefingStep,
@@ -196,7 +199,7 @@ describe("ForensicTriageModule — createForensicTriageController", () => {
     expect(calls.length).toBe(0);
   });
 
-  test("batchAssignFaceSubLabel sends backfill_events: false on intermediate items, true on the final item, and emits progress transitions", async () => {
+  test("batchAssignFaceSubLabel enrolls the whole selection through one enroll_batch request with a single backfill and emits progress transitions", async () => {
     const calls: RecordedFetchCall[] = [];
     const progressLog: Array<BatchFaceProgress | null> = [];
     const itemSuccessLog: Array<{ id: string; name: string | null }> = [];
@@ -209,10 +212,12 @@ describe("ForensicTriageModule — createForensicTriageController", () => {
           ? (JSON.parse(init.body) as Record<string, unknown>)
           : null;
       calls.push({ url, method, body });
-      const isLast = Boolean(body?.backfill_events);
       return jsonResponse(200, {
-        sample_count: calls.length,
-        backfilled_events: isLast ? 5 : 0,
+        success: true,
+        name: "Erik",
+        sample_count: 3,
+        backfilled_events: body?.backfill_events ? 5 : 0,
+        assigned_event_ids: body?.event_ids,
       });
     }) as typeof fetch;
 
@@ -240,29 +245,10 @@ describe("ForensicTriageModule — createForensicTriageController", () => {
 
     expect(calls).toEqual([
       {
-        url: "/api/faces/Erik/enroll",
+        url: "/api/faces/Erik/enroll_batch",
         method: "POST",
         body: {
-          event_id: "det_1",
-          assign_sub_label: true,
-          backfill_events: false,
-        },
-      },
-      {
-        url: "/api/faces/Erik/enroll",
-        method: "POST",
-        body: {
-          event_id: "det_2",
-          assign_sub_label: true,
-          backfill_events: false,
-        },
-      },
-      {
-        url: "/api/faces/Erik/enroll",
-        method: "POST",
-        body: {
-          event_id: "det_3",
-          assign_sub_label: true,
+          event_ids: ["det_1", "det_2", "det_3"],
           backfill_events: true,
         },
       },
@@ -270,8 +256,6 @@ describe("ForensicTriageModule — createForensicTriageController", () => {
 
     expect(progressLog).toEqual([
       { active: true, completed: 0, total: 3, name: "Erik" },
-      { active: true, completed: 1, total: 3, name: "Erik" },
-      { active: true, completed: 2, total: 3, name: "Erik" },
       { active: true, completed: 3, total: 3, name: "Erik" },
       null,
     ]);
@@ -281,6 +265,282 @@ describe("ForensicTriageModule — createForensicTriageController", () => {
       { id: "rev_2", name: "Erik" },
       { id: "rev_3", name: "Erik" },
     ]);
+  });
+
+  test("batchAssignFaceSubLabel chunks large selections, de-duplicates shared events, and only backfills on the final chunk", async () => {
+    const calls: RecordedFetchCall[] = [];
+    const progressLog: Array<BatchFaceProgress | null> = [];
+    const fetchImpl: typeof fetch = (async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : null;
+      calls.push({ url, method: init?.method || "GET", body });
+      return jsonResponse(200, {
+        assigned_event_ids: body?.event_ids,
+        backfilled_events: body?.backfill_events ? 2 : 0,
+      });
+    }) as typeof fetch;
+
+    const items = Array.from({ length: FACE_BATCH_CHUNK_SIZE + 2 }, (_, i) => ({
+      id: `rev_${i}`,
+      // rev_0 and rev_1 share the same primary detection event
+      primaryEventId: i <= 1 ? "det_shared" : `det_${i}`,
+    }));
+    const controller = createForensicTriageController({ fetchImpl });
+    const result = await controller.batchAssignFaceSubLabel({
+      items,
+      rawName: "Erik",
+      onProgress: (p) => progressLog.push(p ? { ...p } : null),
+    });
+
+    expect(calls.length).toBe(2);
+    expect(calls.every((c) => c.url === "/api/faces/Erik/enroll_batch")).toBe(true);
+    const firstIds = calls[0].body?.event_ids as string[];
+    expect(firstIds.length).toBe(FACE_BATCH_CHUNK_SIZE - 1);
+    expect(firstIds.filter((id) => id === "det_shared").length).toBe(1);
+    expect(calls[0].body?.backfill_events).toBe(false);
+    expect(calls[1].body).toEqual({
+      event_ids: [`det_${FACE_BATCH_CHUNK_SIZE}`, `det_${FACE_BATCH_CHUNK_SIZE + 1}`],
+      backfill_events: true,
+    });
+    expect(result.succeededIds.length).toBe(items.length);
+    expect(result.failedIds).toEqual([]);
+    expect(result.totalBackfilled).toBe(2);
+    expect(progressLog.map((p) => p?.completed ?? null)).toEqual([
+      0,
+      FACE_BATCH_CHUNK_SIZE,
+      FACE_BATCH_CHUNK_SIZE + 2,
+      null,
+    ]);
+  });
+
+  function twoChunkItems() {
+    return Array.from({ length: FACE_BATCH_CHUNK_SIZE + 1 }, (_, i) => ({
+      id: `rev_${i}`,
+      primaryEventId: `det_${i}`,
+    }));
+  }
+
+  for (const scenario of ["final chunk errors", "final chunk enrolls nothing"] as const) {
+    test(`batchAssignFaceSubLabel still runs one backfill when the ${scenario}`, async () => {
+      const calls: RecordedFetchCall[] = [];
+      const finalId = `det_${FACE_BATCH_CHUNK_SIZE}`;
+      const fetchImpl: typeof fetch = (async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : null;
+        calls.push({ url, method: init?.method || "GET", body });
+        if (!url.endsWith("/enroll_batch")) {
+          return jsonResponse(200, { success: true, updated: 1 });
+        }
+        const ids = (body?.event_ids as string[]) || [];
+        if (ids.length === 1 && ids[0] === finalId) {
+          return scenario === "final chunk errors"
+            ? jsonResponse(502, { message: "bad gateway" })
+            : jsonResponse(200, {
+                assigned_event_ids: [],
+                enrolled_event_ids: [],
+                missing_event_ids: ids,
+                backfilled_events: 0,
+              });
+        }
+        return jsonResponse(200, {
+          assigned_event_ids: ids,
+          enrolled_event_ids: ids,
+          backfilled_events: body?.backfill_events ? 7 : 0,
+        });
+      }) as typeof fetch;
+
+      const controller = createForensicTriageController({ fetchImpl });
+      const result = await controller.batchAssignFaceSubLabel({
+        items: twoChunkItems(),
+        rawName: "Erik",
+      });
+
+      const batchCalls = calls.filter((c) => c.url.endsWith("/enroll_batch"));
+      expect(batchCalls.map((c) => c.body?.backfill_events)).toEqual([false, true, true]);
+      expect(batchCalls[2].body?.event_ids).toEqual([`det_${FACE_BATCH_CHUNK_SIZE - 1}`]);
+      expect(result.totalBackfilled).toBe(7);
+      if (scenario === "final chunk errors") {
+        expect(calls.some((c) => c.url === `/api/events/${finalId}/sub_label`)).toBe(true);
+        expect(result.succeededIds.length).toBe(FACE_BATCH_CHUNK_SIZE + 1);
+      } else {
+        expect(result.failedIds).toEqual([`rev_${FACE_BATCH_CHUNK_SIZE}`]);
+      }
+    });
+  }
+
+  test("batchAssignFaceSubLabel stops between chunks once cancelled and skips the backfill retry", async () => {
+    const calls: RecordedFetchCall[] = [];
+    let cancelled = false;
+    const fetchImpl: typeof fetch = (async (input, init) => {
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : null;
+      calls.push({ url: String(input), method: init?.method || "GET", body });
+      cancelled = true; // operator navigates away while the first chunk is in flight
+      return jsonResponse(200, {
+        assigned_event_ids: body?.event_ids,
+        enrolled_event_ids: body?.event_ids,
+      });
+    }) as typeof fetch;
+    const progressLog: Array<BatchFaceProgress | null> = [];
+    const itemSuccessLog: string[] = [];
+    const controller = createForensicTriageController({ fetchImpl });
+    const result = await controller.batchAssignFaceSubLabel({
+      items: twoChunkItems(),
+      rawName: "Erik",
+      isCancelled: () => cancelled,
+      onProgress: (p) => progressLog.push(p),
+      onItemSuccess: (id) => itemSuccessLog.push(id),
+    });
+    expect(calls.length).toBe(1);
+    expect(result.succeededIds.length).toBe(FACE_BATCH_CHUNK_SIZE);
+    expect(itemSuccessLog).toEqual([]);
+    expect(progressLog.length).toBe(1);
+  });
+
+  test("batchAssignFaceSubLabel reports server-side missing events as failures without marking them succeeded", async () => {
+    const fetchImpl: typeof fetch = (async () =>
+      jsonResponse(200, {
+        assigned_event_ids: ["det_1"],
+        missing_event_ids: ["det_gone"],
+        backfilled_events: 0,
+      })) as typeof fetch;
+    const itemSuccessLog: string[] = [];
+    const controller = createForensicTriageController({ fetchImpl });
+    const result = await controller.batchAssignFaceSubLabel({
+      items: [
+        { id: "rev_1", primaryEventId: "det_1" },
+        { id: "rev_gone", primaryEventId: "det_gone" },
+        { id: "   " },
+      ],
+      rawName: "Erik",
+      onItemSuccess: (id) => itemSuccessLog.push(id),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.succeededIds).toEqual(["rev_1"]);
+    expect(result.failedIds).toEqual(["rev_gone"]);
+    expect(result.total).toBe(2);
+    expect(itemSuccessLog).toEqual(["rev_1"]);
+  });
+
+  test("batchAssignFaceSubLabel falls back to per-event sub_label assignment when enroll_batch is refused", async () => {
+    const calls: RecordedFetchCall[] = [];
+    const fetchImpl: typeof fetch = (async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : null;
+      calls.push({ url, method: init?.method || "GET", body });
+      if (url.endsWith("/enroll_batch")) {
+        return jsonResponse(403, {
+          success: false,
+          message: "Camera-restricted users cannot modify global face gallery",
+        });
+      }
+      if (url.includes("det_bad")) return jsonResponse(404, { success: false });
+      return jsonResponse(200, { success: true, updated: 1 });
+    }) as typeof fetch;
+    const controller = createForensicTriageController({ fetchImpl });
+    const result = await controller.batchAssignFaceSubLabel({
+      items: [
+        { id: "rev_1", primaryEventId: "det_1" },
+        { id: "rev_bad", primaryEventId: "det_bad" },
+      ],
+      rawName: "Erik",
+    });
+    expect(result.succeededIds).toEqual(["rev_1"]);
+    expect(result.failedIds).toEqual(["rev_bad"]);
+    expect(calls.map((c) => c.url)).toEqual([
+      "/api/faces/Erik/enroll_batch",
+      "/api/events/det_1/sub_label",
+      "/api/events/det_bad/sub_label",
+    ]);
+    expect(calls[1].body).toEqual({
+      sub_label: "Erik",
+      sub_label_score: 1.0,
+      enroll_face: true,
+    });
+  });
+
+  test("batchAssignFaceSubLabel with enrollInGallery=false labels each event without touching the gallery", async () => {
+    const calls: RecordedFetchCall[] = [];
+    const fetchImpl: typeof fetch = (async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : null;
+      calls.push({ url, method: init?.method || "GET", body });
+      return jsonResponse(200, { success: true, updated: 1 });
+    }) as typeof fetch;
+    const controller = createForensicTriageController({ fetchImpl });
+    const result = await controller.batchAssignFaceSubLabel({
+      items: ["ev_1", "ev_2"],
+      rawName: "Erik",
+      enrollInGallery: false,
+    });
+    expect(result.succeededIds).toEqual(["ev_1", "ev_2"]);
+    expect(calls.map((c) => c.url)).toEqual([
+      "/api/events/ev_1/sub_label",
+      "/api/events/ev_2/sub_label",
+    ]);
+    expect(calls.every((c) => c.body?.enroll_face === false)).toBe(true);
+  });
+
+  test("batchAssignFaceSubLabel rejects invalid names before any request", async () => {
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = (async (input) => {
+      calls.push(String(input));
+      return jsonResponse(200, {});
+    }) as typeof fetch;
+    const controller = createForensicTriageController({ fetchImpl });
+    for (const rawName of ["unknown", "../etc", "!!!", "   "]) {
+      const res = await controller.batchAssignFaceSubLabel({
+        items: ["ev_1"],
+        rawName,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.invalidName).toBe(true);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("parseFaceBatchEnrollResponse and chunkFaceBatchItems tolerate malformed input", () => {
+    expect(parseFaceBatchEnrollResponse(null)).toEqual({
+      assignedEventIds: [],
+      enrolledEventIds: [],
+      backfilledEvents: 0,
+      sampleCount: 0,
+    });
+    expect(
+      parseFaceBatchEnrollResponse({
+        assigned_event_ids: ["ev_1", 7, "", null, "ev_2"],
+        enrolled_event_ids: ["ev_1", {}],
+        backfilled_events: "3",
+        sample_count: -4,
+      })
+    ).toEqual({
+      assignedEventIds: ["ev_1", "ev_2"],
+      enrolledEventIds: ["ev_1"],
+      backfilledEvents: 3,
+      sampleCount: 0,
+    });
+    expect(parseFaceBatchEnrollResponse({ assigned_event_ids: "ev_1" }).assignedEventIds).toEqual(
+      []
+    );
+
+    expect(chunkFaceBatchItems([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
+    expect(chunkFaceBatchItems([], 25)).toEqual([]);
+    expect(chunkFaceBatchItems([1, 2], 0)).toEqual([[1], [2]]);
+    expect(chunkFaceBatchItems([1, 2], Number.NaN)).toEqual([[1], [2]]);
   });
 
   test("assignFaceSubLabel clears sub_label across all detectionEventIds when rawName is null or empty", async () => {
@@ -894,7 +1154,7 @@ describe("ForensicTriageModule — createForensicTriageController", () => {
     ).toBe(true);
   });
 
-  test("batchAssignFaceSubLabel falls back to /api/events/{id}/sub_label on 422 and guarantees backfill_events: true runs when final item falls back", async () => {
+  test("batchAssignFaceSubLabel treats server labeled-only items as assigned and keeps the single backfill when the final item has no face crop", async () => {
     const calls: RecordedFetchCall[] = [];
     const itemSuccessLog: Array<{ id: string; name: string | null }> = [];
 
@@ -907,23 +1167,17 @@ describe("ForensicTriageModule — createForensicTriageController", () => {
           : null;
       calls.push({ url, method, body });
 
-      if (url === "/api/faces/Erik/enroll") {
-        // Simulate det_2 (the final item in the batch) having no detectable face crop (422)
-        if (body?.event_id === "det_2") {
-          return jsonResponse(422, {
-            message: "No detectable face crop in event snapshot",
-          });
-        }
+      if (url === "/api/faces/Erik/enroll_batch") {
+        // det_2 (the final item) has no enrollable face crop: the server still assigns the
+        // sub-label (labeled_only) and runs the batch backfill because det_1 enrolled.
         return jsonResponse(200, {
+          success: true,
+          name: "Erik",
           sample_count: 2,
           backfilled_events: body?.backfill_events ? 4 : 0,
-        });
-      }
-
-      if (url === "/api/events/det_2/sub_label") {
-        return jsonResponse(200, {
-          status: "ok",
-          sub_label: body?.sub_label ?? null,
+          assigned_event_ids: ["det_1", "det_2"],
+          enrolled_event_ids: ["det_1"],
+          labeled_only_event_ids: ["det_2"],
         });
       }
 
@@ -954,43 +1208,13 @@ describe("ForensicTriageModule — createForensicTriageController", () => {
       { id: "rev_2", name: "Erik" },
     ]);
 
-    // 1. det_1 enrolled with backfill_events: false
-    // 2. det_2 attempted /enroll with backfill_events: true -> 422 -> fell back to /api/events/det_2/sub_label
-    // 3. Because det_1 succeeded /enroll without backfill_events: true and det_2's /enroll failed, backfill_events: true was triggered on det_1
+    // One request carries the whole selection; no client-side retry or trailing backfill pass.
     expect(calls).toEqual([
       {
-        url: "/api/faces/Erik/enroll",
+        url: "/api/faces/Erik/enroll_batch",
         method: "POST",
         body: {
-          event_id: "det_1",
-          assign_sub_label: true,
-          backfill_events: false,
-        },
-      },
-      {
-        url: "/api/faces/Erik/enroll",
-        method: "POST",
-        body: {
-          event_id: "det_2",
-          assign_sub_label: true,
-          backfill_events: true,
-        },
-      },
-      {
-        url: "/api/events/det_2/sub_label",
-        method: "POST",
-        body: {
-          sub_label: "Erik",
-          sub_label_score: 1.0,
-          enroll_face: true,
-        },
-      },
-      {
-        url: "/api/faces/Erik/enroll",
-        method: "POST",
-        body: {
-          event_id: "det_1",
-          assign_sub_label: true,
+          event_ids: ["det_1", "det_2"],
           backfill_events: true,
         },
       },

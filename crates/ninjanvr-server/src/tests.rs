@@ -3628,6 +3628,85 @@ async fn face_recognition_gallery_and_sub_label_http_endpoints_work_end_to_end()
     assert_eq!(ev_after["sub_label"], "Bruno");
     assert!((ev_after["sub_label_score"].as_f64().unwrap() - 0.89).abs() < 1e-5);
 
+    // 3b. Invalid enrollment / batch inputs are rejected with 400 before touching the gallery
+    for (uri, body) in [
+        (
+            "/api/faces/Bruno/enroll",
+            r#"{"image_base64":"%%%not-base64%%%"}"#,
+        ),
+        ("/api/faces/Bruno/enroll", r#"{"event_id":"../escape"}"#),
+        ("/api/faces/Bruno/enroll_batch", r#"{"event_ids":[]}"#),
+        (
+            "/api/faces/Bruno/enroll_batch",
+            r#"{"event_ids":["ev_person_bruno","../escape"]}"#,
+        ),
+        (
+            "/api/faces/unknown/enroll_batch",
+            r#"{"event_ids":["ev_person_bruno"]}"#,
+        ),
+        ("/api/faces/Bruno/enroll_batch", r#"{"event_ids":"#),
+    ] {
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "{uri} {body}");
+    }
+    assert_eq!(
+        state.db.get_event("ev_person_bruno").unwrap().unwrap()["sub_label"],
+        "Bruno"
+    );
+
+    // 3c. POST /api/faces/bruno/enroll_batch de-duplicates, resolves canonical casing,
+    //     reports missing events, and is idempotent on replay
+    let batch_body = r#"{"event_ids":["ev_person_bruno","ev_person_bruno","ev_missing_batch"],"backfill_events":true}"#;
+    let mut first_batch: Option<Value> = None;
+    for _ in 0..2 {
+        let batch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/faces/bruno/enroll_batch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(batch_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+        let batch_json: Value =
+            serde_json::from_slice(&to_bytes(batch_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(batch_json["success"], true);
+        assert_eq!(batch_json["name"], "Bruno");
+        assert_eq!(batch_json["duplicates_dropped"], 1);
+        assert_eq!(batch_json["assigned_event_ids"], json!(["ev_person_bruno"]));
+        assert_eq!(batch_json["missing_event_ids"], json!(["ev_missing_batch"]));
+        // ev_person_bruno has no stored snapshot/thumbnail: it is labelled, but no placeholder
+        // sample is enrolled into the gallery.
+        assert_eq!(
+            batch_json["labeled_only_event_ids"],
+            json!(["ev_person_bruno"])
+        );
+        assert_eq!(batch_json["sample_count"], 1);
+        if let Some(ref prev) = first_batch {
+            assert_eq!(&batch_json, prev, "replayed batch must be idempotent");
+        }
+        first_batch = Some(batch_json);
+    }
+    let ev_batched = state.db.get_event("ev_person_bruno").unwrap().unwrap();
+    assert_eq!(ev_batched["sub_label"], "Bruno");
+    assert!((ev_batched["sub_label_score"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+
     // 4. DELETE /api/faces/Bruno
     let del_resp = app
         .clone()
@@ -15998,6 +16077,11 @@ cameras:
         ("POST", "/api/profile", r#"{"profile":"disarmed"}"#),
         ("POST", "/api/front_door/state", r#"{"record":false}"#),
         ("POST", "/api/front_door/ptz/stop", r#"{}"#),
+        (
+            "POST",
+            "/api/faces/Alice/enroll_batch",
+            r#"{"event_ids":["ev_r14_fd"]}"#,
+        ),
     ] {
         let r_csrf = auth_app
             .clone()
@@ -16038,6 +16122,11 @@ cameras:
         ("POST", "/api/debug/reprocess", r#"{}"#),
         ("POST", "/api/notifications/test", ""),
         ("POST", "/api/faces/Alice/enroll", ""),
+        (
+            "POST",
+            "/api/faces/Alice/enroll_batch",
+            r#"{"event_ids":["ev_r14_fd"]}"#,
+        ),
         ("DELETE", "/api/faces/Alice", ""),
         ("POST", "/api/dataset/samples/from-event/ev_r14_fd", r#"{}"#),
         ("POST", "/api/profile", r#"{"profile":"disarmed"}"#),

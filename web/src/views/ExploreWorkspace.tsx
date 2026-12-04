@@ -48,6 +48,10 @@ import {
   shouldApplyEventMutationResult,
   validateLicensePlateFormat,
 } from "../utils/forensicTriage";
+import {
+  resolveFaceAssignmentIntent,
+  resolveFaceBatchTargetIds,
+} from "../utils/faceAssignment";
 
 export type {
   BatchFaceProgress,
@@ -441,19 +445,16 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
 
   const handleAssignFaceSubLabel = async (overrideName?: string | null) => {
     const raw = overrideName !== undefined ? overrideName : faceNameDraft;
-    const clean =
-      raw && raw.trim().length > 0
-        ? normalizeFaceProfileName(raw) || null
-        : null;
-    if (raw && raw.trim().length > 0 && !clean) {
+    const intent = resolveFaceAssignmentIntent(raw, selectedBatchEventIds.length);
+    if (intent.kind === "invalid") {
       notify("Enter a valid face name (letters, numbers, spaces, _ or -)");
       return;
     }
-    if (selectedBatchEventIds.length > 0 && clean) {
-      await handleBatchAssignFace(clean);
+    if (intent.kind === "batch-assign") {
+      await handleBatchAssignFace(intent.name);
       return;
     }
-    if (selectedBatchEventIds.length > 0 && clean === null) {
+    if (intent.kind === "batch-clear") {
       const targetIds = [...selectedBatchEventIds];
       await triageController.batchAssignFaceSubLabel({
         items: targetIds,
@@ -485,7 +486,7 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
     try {
       const result = await triageController.assignFaceSubLabel({
         primaryEventId: targetId,
-        rawName: clean,
+        rawName: intent.name,
         targetKind: "event",
         targetId,
         getActiveTargetId: () => selectedEventIdRef.current,
@@ -532,10 +533,6 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
     }
   };
 
-  const handleEnrollFaceFromEvent = async () => {
-    await handleAssignFaceSubLabel();
-  };
-
   const handleBatchAssignFace = async (overrideName?: string) => {
     const raw = overrideName !== undefined ? overrideName : faceNameDraft;
     const cleanName = normalizeFaceProfileName(raw || "");
@@ -543,12 +540,7 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
       notify("Enter or pick a person name (e.g. Erik) before batch face assignment");
       return;
     }
-    const targetIds =
-      selectedBatchEventIds.length > 0
-        ? selectedBatchEventIds
-        : selectedEvent
-        ? [selectedEvent.id]
-        : [];
+    const targetIds = resolveFaceBatchTargetIds(selectedBatchEventIds, selectedEvent?.id);
     if (targetIds.length === 0) {
       notify("Select one or more events to assign & enroll in batch");
       return;
