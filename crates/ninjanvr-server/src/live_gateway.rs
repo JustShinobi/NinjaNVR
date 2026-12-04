@@ -99,7 +99,7 @@ async fn read_bounded_upstream_bytes(
         return None;
     }
     let mut out = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
+    while let Some(chunk) = resp.chunk().await.ok()? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return None;
         }
@@ -150,7 +150,10 @@ impl Go2RtcUpstreamPort for ReqwestGo2RtcUpstream {
                 .map(str::to_string);
             let body = read_bounded_upstream_bytes(resp, MAX_GO2RTC_STREAMS_JSON_BYTES)
                 .await
-                .ok_or_else(|| "Upstream go2rtc streams JSON exceeded maximum size".to_string())?;
+                .ok_or_else(|| {
+                    "Failed to read upstream go2rtc streams JSON or response exceeded maximum size"
+                        .to_string()
+                })?;
             Ok(Go2RtcHttpUpstreamResponse {
                 status,
                 content_type,
@@ -191,7 +194,8 @@ impl Go2RtcUpstreamPort for ReqwestGo2RtcUpstream {
             let body = read_bounded_upstream_bytes(resp, MAX_WEBRTC_SDP_BYTES)
                 .await
                 .ok_or_else(|| {
-                    "Upstream go2rtc WebRTC response exceeded maximum size".to_string()
+                    "Failed to read upstream go2rtc WebRTC response or response exceeded maximum size"
+                        .to_string()
                 })?;
             Ok(Go2RtcHttpUpstreamResponse {
                 status,
@@ -959,6 +963,80 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
     use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn serve_http_once(response: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut buf = [0; 1024];
+                let read = stream.read(&mut buf).await.unwrap();
+                assert!(read > 0, "client must send HTTP request headers");
+                request.extend_from_slice(&buf[..read]);
+            }
+            stream.write_all(response).await.unwrap();
+            // Oversized-body tests can drop the response before the server closes it.
+            let _ = stream.shutdown().await;
+        });
+        (format!("http://{address}"), task)
+    }
+
+    #[tokio::test]
+    async fn go2rtc_upstream_rejects_truncated_and_malformed_response_bodies() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let upstream =
+            ReqwestGo2RtcUpstream::new(reqwest::Client::builder().no_proxy().build().unwrap());
+        let responses: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nv=0\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nv=0\r\n\r\nX\r\n",
+        ];
+        for response in responses {
+            for webrtc in [false, true] {
+                let (base, server) = serve_http_once(response).await;
+                let result = if webrtc {
+                    upstream
+                        .post_webrtc_sdp(&base, "", "application/sdp", Bytes::new())
+                        .await
+                } else {
+                    upstream.get_streams_json(&base, None).await
+                };
+                server.await.unwrap();
+                let error = result.expect_err("incomplete upstream body must be rejected");
+                assert!(
+                    error.starts_with("Failed to read upstream go2rtc"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_upstream_reader_accepts_complete_bodies_and_enforces_size_limits() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        type BodyReadCase = (&'static [u8], usize, Option<&'static [u8]>);
+        let cases: &[BodyReadCase] = &[
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", 3, Some(b"abc")),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 0, Some(b"")),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", 2, None),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n", 3, Some(b"abc")),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n", 2, None),
+        ];
+        for (response, max_bytes, expected) in cases {
+            let (base, server) = serve_http_once(response).await;
+            let response = client.get(&base).send().await.unwrap();
+            let result = read_bounded_upstream_bytes(response, *max_bytes).await;
+            server.await.unwrap();
+            assert_eq!(result.as_deref(), *expected);
+        }
+    }
 
     #[tokio::test]
     async fn live_stream_gateway_permits_sub_talk_and_sub_talkback_for_scoped_camera_user() {
