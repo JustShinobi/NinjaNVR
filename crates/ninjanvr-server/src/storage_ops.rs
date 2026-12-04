@@ -20,7 +20,9 @@ use tracing::{info, warn};
 
 use crate::auth_gate::{AccessTarget, authenticate_read};
 use crate::media_lifecycle;
-use crate::share_engine::purge_revoked_share_credits;
+use crate::share_engine::{
+    SHARE_REDACTED_PREFIX, is_share_artifact_id, purge_revoked_share_credits,
+};
 use crate::vod_routes::resolve_configured_cold_dir;
 use crate::{AppState, is_safe_id, stat_mount_mb};
 
@@ -1136,7 +1138,7 @@ fn compute_unscoped_breakdown_sync(
                 // Live fallback frame (~15-30 KB per camera); excluded from purgeable previews count
                 continue;
             }
-            if fname.starts_with("share_clip_") || fname.starts_with("share_redacted_") {
+            if is_share_artifact_id(fname) {
                 exports_media_total_bytes += len;
                 share_artifacts_count += 1;
                 continue;
@@ -1292,9 +1294,10 @@ fn compute_unscoped_breakdown_sync(
             let len = meta.len();
             exports_media_total_bytes += len;
             if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                if fname.starts_with("share_clip_")
-                    || fname.starts_with("share_redacted_")
-                    || fname.starts_with(".share_redacted_")
+                if is_share_artifact_id(fname)
+                    || fname
+                        .strip_prefix('.')
+                        .is_some_and(|s| s.starts_with(SHARE_REDACTED_PREFIX))
                 {
                     share_artifacts_count += 1;
                 } else if let Some(cam) = export_video_names_to_cam.get(fname)
@@ -2196,8 +2199,7 @@ async fn execute_storage_cleanup_core(
                                 };
                                 if fname.starts_with('.')
                                     || fname.starts_with("latest_")
-                                    || fname.starts_with("share_clip_")
-                                    || fname.starts_with("share_redacted_")
+                                    || is_share_artifact_id(&fname)
                                     || (!prune_retained_segments && fname.starts_with("review-"))
                                     || !is_safe_id(&fname)
                                 {

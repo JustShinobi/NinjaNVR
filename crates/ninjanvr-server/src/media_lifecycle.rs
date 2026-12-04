@@ -5,7 +5,7 @@ use ninjanvr_db::{CameraScope, NinjaDatabase};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::share_engine::{ensure_path_within_canon_media_dir, ensure_path_within_media_dir};
+use crate::media_fs::{ensure_path_within_canon_media_dir, ensure_path_within_media_dir};
 
 /// Normalized, typed view of an event JSON envelope across legacy top-level columns
 /// and nested `data.*` / `data.provenance.*` fallback shapes.
