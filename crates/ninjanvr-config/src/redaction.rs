@@ -12,6 +12,7 @@
 //!   authority, via [`restore_scrubbed_url`] and [`restore_scrubbed_json`].
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde_json::Value;
 
@@ -144,7 +145,6 @@ fn extract_query_params_into<'a>(after_scheme: &'a str, out: &mut BTreeMap<Strin
 fn restore_url_query_params_with_depth(
     scrubbed_rest: &str,
     orig_params: &BTreeMap<String, &str>,
-    originals: &[String],
     depth: usize,
 ) -> String {
     if !is_url_scrubbed(scrubbed_rest) {
@@ -172,15 +172,14 @@ fn restore_url_query_params_with_depth(
                     restored_pairs.push(pair.to_string());
                 }
             } else if depth < MAX_URL_RESTORE_DEPTH && is_url_scrubbed(v) {
-                let mut nested_candidates = Vec::new();
-                if let Some(orig_v) = orig_params.get(&k.to_ascii_lowercase()) {
-                    nested_candidates.push((*orig_v).to_string());
-                }
-                for u in originals {
-                    if !nested_candidates.contains(u) {
-                        nested_candidates.push(u.clone());
-                    }
-                }
+                // Nested URLs are only restored from the same parameter of an original whose
+                // outer authority already matched. Offering every original here would let an
+                // operator graft another camera's credentials onto an arbitrary outer host
+                // (`http://attacker/x?src=rtsp://*:*@camera/main`).
+                let nested_candidates: Vec<String> = orig_params
+                    .get(&k.to_ascii_lowercase())
+                    .map(|orig_v| vec![(*orig_v).to_string()])
+                    .unwrap_or_default();
                 let restored_v = restore_scrubbed_url_with_depth(v, &nested_candidates, depth + 1);
                 restored_pairs.push(format!("{k}={restored_v}"));
             } else {
@@ -226,6 +225,7 @@ fn restore_scrubbed_url_with_depth(input: &str, originals: &[String], depth: usi
                 Some(input_userinfo)
             };
             let mut orig_params = BTreeMap::new();
+            let mut inline_secrets = BTreeMap::new();
             let mut matched_any = false;
             for tier in 0..4 {
                 for orig in originals {
@@ -259,17 +259,20 @@ fn restore_scrubbed_url_with_depth(input: &str, originals: &[String], depth: usi
                             best_creds = Some(orig_creds);
                         }
                         extract_query_params_into(orig_after, &mut orig_params);
+                        extract_inline_secrets_into(orig, &mut inline_secrets);
                     }
                 }
             }
             if matched_any && let Some(effective_creds) = best_creds {
-                let restored_rest =
-                    restore_url_query_params_with_depth(rest, &orig_params, originals, depth);
-                let candidate = format!(
-                    "{}{}@{}",
-                    &input[..scheme_idx + 3],
-                    effective_creds,
-                    restored_rest
+                let restored_rest = restore_url_query_params_with_depth(rest, &orig_params, depth);
+                let candidate = restore_inline_key_equals_secrets(
+                    &format!(
+                        "{}{}@{}",
+                        &input[..scheme_idx + 3],
+                        effective_creds,
+                        restored_rest
+                    ),
+                    &inline_secrets,
                 );
                 if candidate != input {
                     return candidate;
@@ -279,6 +282,7 @@ fn restore_scrubbed_url_with_depth(input: &str, originals: &[String], depth: usi
             let target_host_port = extract_authority_host_port(after_scheme);
             let target_host = extract_authority_host(after_scheme);
             let mut orig_params = BTreeMap::new();
+            let mut inline_secrets = BTreeMap::new();
             let mut matched_any = false;
             for tier in 0..4 {
                 for orig in originals {
@@ -308,18 +312,19 @@ fn restore_scrubbed_url_with_depth(input: &str, originals: &[String], depth: usi
                     if exact_tier == tier {
                         matched_any = true;
                         extract_query_params_into(orig_after, &mut orig_params);
+                        extract_inline_secrets_into(orig, &mut inline_secrets);
                     }
                 }
             }
             if matched_any {
-                let restored_after = restore_url_query_params_with_depth(
-                    after_scheme,
-                    &orig_params,
-                    originals,
-                    depth,
+                let restored_after =
+                    restore_url_query_params_with_depth(after_scheme, &orig_params, depth);
+                let candidate = restore_inline_key_equals_secrets(
+                    &format!("{}{}", &input[..scheme_idx + 3], restored_after),
+                    &inline_secrets,
                 );
-                if restored_after != after_scheme {
-                    return format!("{}{}", &input[..scheme_idx + 3], restored_after);
+                if candidate != input {
+                    return candidate;
                 }
             }
         }
@@ -861,13 +866,12 @@ fn find_flow_value_end(val_trimmed: &str) -> usize {
     val_trimmed.len()
 }
 
-fn scrub_inline_key_equals_secrets(line: &str) -> String {
-    if !line.contains('=') {
-        return line.to_string();
-    }
+/// Locates every standalone `key=value` pair whose key is sensitive (see
+/// [`is_sensitive_query_param_key`]) and returns the key with the byte range of its value.
+/// Scrubbing and restoration share this tokenizer so they always agree on what was masked.
+fn sensitive_inline_pairs(line: &str) -> Vec<(&str, Range<usize>)> {
     let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut copy_from = 0usize;
+    let mut pairs = Vec::new();
     let mut search_from = 0usize;
     while search_from < line.len() {
         let Some(rel_eq) = line[search_from..].find('=') else {
@@ -883,23 +887,15 @@ fn scrub_inline_key_equals_secrets(line: &str) -> String {
         {
             k_start -= 1;
         }
-        if k_start == eq_pos {
+        if k_start == eq_pos
+            || (k_start > 0
+                && !matches!(
+                    bytes[k_start - 1],
+                    b'?' | b'&' | b';' | b' ' | b'\t' | b'"' | b'\'' | b',' | b'{' | b'[' | b'('
+                ))
+        {
             search_from = eq_pos + 1;
             continue;
-        }
-        if k_start > 0 {
-            let prev = if k_start == copy_from {
-                b'*'
-            } else {
-                bytes[k_start - 1]
-            };
-            if !matches!(
-                prev,
-                b'?' | b'&' | b';' | b' ' | b'\t' | b'"' | b'\'' | b',' | b'{' | b'[' | b'('
-            ) {
-                search_from = eq_pos + 1;
-                continue;
-            }
         }
         let Some(key_name) = line.get(k_start..eq_pos) else {
             search_from = eq_pos + 1;
@@ -911,22 +907,69 @@ fn scrub_inline_key_equals_secrets(line: &str) -> String {
         }
         let val_start = eq_pos + 1;
         let rest = &line[val_start..];
-        let val_end_rel = rest
-            .find(['&', ';', ' ', '\t', '"', '\'', '#', ',', '}', ']', ')'])
-            .unwrap_or(rest.len());
-        let val_end = val_start + val_end_rel;
-        let val_slice = &rest[..val_end_rel];
-        if !val_slice.is_empty() && val_slice != "***" && val_slice != "*" {
-            out.push_str(&line[copy_from..val_start]);
-            out.push_str("***");
-            copy_from = val_end;
-        }
+        let val_end = val_start
+            + rest
+                .find(['&', ';', ' ', '\t', '"', '\'', '#', ',', '}', ']', ')'])
+                .unwrap_or(rest.len());
+        pairs.push((key_name, val_start..val_end));
         search_from = val_end;
+    }
+    pairs
+}
+
+fn is_masked_or_empty_secret(val: &str) -> bool {
+    val.is_empty() || val == "***" || val == "*"
+}
+
+fn scrub_inline_key_equals_secrets(line: &str) -> String {
+    if !line.contains('=') {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut copy_from = 0usize;
+    for (_, range) in sensitive_inline_pairs(line) {
+        if !is_masked_or_empty_secret(&line[range.clone()]) {
+            out.push_str(&line[copy_from..range.start]);
+            out.push_str("***");
+            copy_from = range.end;
+        }
     }
     if copy_from == 0 {
         return line.to_string();
     }
     out.push_str(&line[copy_from..]);
+    out
+}
+
+/// Collects the real values of standalone sensitive `key=value` pairs from an original string,
+/// keyed by lowercase key. The first occurrence of a key wins, matching query-param restoration.
+fn extract_inline_secrets_into<'a>(original: &'a str, out: &mut BTreeMap<String, &'a str>) {
+    for (key, range) in sensitive_inline_pairs(original) {
+        let val = &original[range];
+        if !is_masked_or_empty_secret(val) {
+            out.entry(key.to_ascii_lowercase()).or_insert(val);
+        }
+    }
+}
+
+/// Puts real values back into standalone `key=***` pairs (for example `-headers token=***` in a
+/// go2rtc `exec:` command) using secrets taken from originals whose authority already matched.
+fn restore_inline_key_equals_secrets(scrubbed: &str, secrets: &BTreeMap<String, &str>) -> String {
+    if secrets.is_empty() || !scrubbed.contains("=***") {
+        return scrubbed.to_string();
+    }
+    let mut out = String::with_capacity(scrubbed.len());
+    let mut copy_from = 0usize;
+    for (key, range) in sensitive_inline_pairs(scrubbed) {
+        if &scrubbed[range.clone()] == "***"
+            && let Some(orig_val) = secrets.get(&key.to_ascii_lowercase())
+        {
+            out.push_str(&scrubbed[copy_from..range.start]);
+            out.push_str(orig_val);
+            copy_from = range.end;
+        }
+    }
+    out.push_str(&scrubbed[copy_from..]);
     out
 }
 
@@ -1058,8 +1101,8 @@ pub fn scrub_json_value(val: &Value) -> Value {
 }
 
 /// Masks the value stored under a secret-bearing key. Non-empty strings and numbers (numeric
-/// PINs/passwords) collapse to `"***"`, arrays mask each element, and nested objects fall back
-/// to the generic recursive scrub so their own sensitive keys are still caught.
+/// PINs/passwords) collapse to `"***"`, and arrays and nested objects mask every leaf, so
+/// `{"password": {"value": "x"}}` cannot leak through an unremarkable inner key.
 fn mask_sensitive_json_value(val: &Value) -> Value {
     match val {
         Value::String(s) => {
@@ -1076,7 +1119,12 @@ fn mask_sensitive_json_value(val: &Value) -> Value {
         }
         Value::Number(_) => Value::String("***".to_string()),
         Value::Array(arr) => Value::Array(arr.iter().map(mask_sensitive_json_value).collect()),
-        other => scrub_json_value(other),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (scrub_rtsp_credentials(k), mask_sensitive_json_value(v)))
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 
@@ -1264,12 +1312,36 @@ mod tests {
     }
 
     #[test]
-    fn restore_recursion_is_bounded() {
-        assert_eq!(MAX_URL_RESTORE_DEPTH, 2);
-        let deep = "http://127.0.0.1:1984/a?src=http://127.0.0.1:1985/b?src=http://127.0.0.1:1986/c?src=rtsp://*:*@192.0.2.30/main";
-        // No original matches the outer authority, so the value must come back unchanged
-        // instead of recursing without bound.
-        assert_eq!(restore_scrubbed_url(deep, &[]), deep);
+    fn nested_restore_never_grafts_credentials_onto_a_foreign_outer_host() {
+        // The outer host matches a credential-free original, while the nested camera URL only
+        // exists in a different original. Restoring would hand the camera password to the
+        // outer host, so the nested URL must stay masked.
+        let originals = vec![
+            "http://relay.example.invalid/".to_string(),
+            "rtsp://admin:rtspS3cretPw@192.0.2.10:554/main".to_string(),
+        ];
+        let probe = "http://relay.example.invalid/x?src=rtsp://*:*@192.0.2.10:554/main";
+        let restored = restore_scrubbed_url(probe, &originals);
+        assert_no_secret(&restored);
+        assert_eq!(restored, probe);
+    }
+
+    #[test]
+    fn restores_standalone_secrets_after_operator_edits_free_text() {
+        let originals = vec![
+            "exec:ffmpeg -i rtsp://u:nestedRtspPw@192.0.2.51/a -headers token=execTok3n"
+                .to_string(),
+        ];
+        let edited_without_userinfo_match =
+            "exec:ffmpeg -re -i rtsp://*:*@192.0.2.51/a -headers token=***";
+        assert_eq!(
+            restore_scrubbed_url(edited_without_userinfo_match, &originals),
+            "exec:ffmpeg -re -i rtsp://u:nestedRtspPw@192.0.2.51/a -headers token=execTok3n"
+        );
+
+        // A secret from an original on another host is never offered.
+        let foreign = "exec:ffmpeg -i rtsp://*:*@198.51.100.9/a -headers token=***";
+        assert_eq!(restore_scrubbed_url(foreign, &originals), foreign);
     }
 
     #[test]
@@ -1301,6 +1373,7 @@ mod tests {
             "client_secret": "",
             "secret": null,
             "refresh_token": "***",
+            "api_key": {"value": "apiK3yHeader", "rotations": [424242]},
             "nested": {"onvif": {"password": "onvifS3cretPw", "host": "http://onvif:onvifS3cretPw@192.0.2.40/onvif"}}
         });
         let scrubbed = scrub_json_value(&input);
@@ -1318,6 +1391,11 @@ mod tests {
         assert_eq!(scrubbed["client_secret"], "", "empty secrets stay empty");
         assert_eq!(scrubbed["secret"], Value::Null, "absent secrets stay null");
         assert_eq!(scrubbed["refresh_token"], "***");
+        assert_eq!(
+            scrubbed["api_key"],
+            json!({"value": "***", "rotations": ["***"]}),
+            "every leaf under a sensitive key is masked"
+        );
         assert_eq!(scrubbed["nested"]["onvif"]["password"], "***");
         assert_eq!(
             scrubbed["nested"]["onvif"]["host"],
@@ -1392,6 +1470,9 @@ mqtt:
   port: 1883
   user: mqtt_admin
   password: mqttS3cretPw
+genai:
+  enabled: false
+  api_key: apiK3yValue
 cameras:
   front:
     enabled: true
@@ -1433,6 +1514,7 @@ go2rtc:
             .expect("persisted YAML reloads");
 
         assert_eq!(reloaded.mqtt.password, original.mqtt.password);
+        assert_eq!(reloaded.genai.api_key.as_deref(), Some("apiK3yValue"));
         let (front, orig_front) = (&reloaded.cameras["front"], &original.cameras["front"]);
         assert_eq!(front.webui_url, orig_front.webui_url);
         assert_eq!(front.onvif.host, orig_front.onvif.host);
