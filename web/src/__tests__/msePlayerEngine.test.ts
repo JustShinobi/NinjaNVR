@@ -839,3 +839,115 @@ describe("MseDualSlotSessionController across MsePlatformAdapter seam", () => {
     expect(h.webSockets[4].url).toBe("ws://nvr.local/live/mse/api/ws?src=cam2");
   });
 });
+
+describe("MseDualSlotSessionController suspend/resume (viewport guard)", () => {
+  const handshake = (ws: MseWebSocketLike) => {
+    ws.onopen?.();
+    ws.onmessage?.({
+      data: JSON.stringify({ type: "mse", value: 'video/mp4; codecs="avc1.640029"' }),
+    });
+    ws.onmessage?.({ data: new Uint8Array([1, 2]).buffer });
+  };
+
+  test("suspend() parks a live stream: captures the last frame, closes the socket, revokes the MediaSource URL and cancels timers", () => {
+    const h = createFakeMseHarness();
+    const states: boolean[] = [];
+    const ctrl = createMseDualSlotSessionController({
+      adapter: h.adapter,
+      jitterSeed: 0,
+      onStateChange: (snap) => states.push(snap.suspended),
+    });
+    ctrl.connectStream("garagem_sub", { isCameraOrModeSwitch: true });
+    handshake(h.webSockets[0]);
+    expect(ctrl.getSnapshot().mseReady).toBe(true);
+    const capturedBefore = h.capturedSlots.length;
+
+    ctrl.suspend();
+    const snap = ctrl.getSnapshot();
+    expect(snap.suspended).toBe(true);
+    expect(ctrl.isSuspended()).toBe(true);
+    expect(snap.mseReady).toBe(false);
+    expect(snap.streamDisconnected).toBe(false);
+    expect(snap.currentStreamUrl).toBe("garagem_sub");
+    expect(h.webSockets[0].closed).toBe(true);
+    expect(h.revokedUrls).toContain("blob:nvr-slot-0");
+    expect(h.capturedSlots.length).toBeGreaterThan(capturedBefore);
+    expect(h.timers.size).toBe(0);
+    expect(states[states.length - 1]).toBe(true);
+
+    // Idempotent.
+    const emitted = states.length;
+    ctrl.suspend();
+    expect(states.length).toBe(emitted);
+  });
+
+  test("while parked, connectStream / recoverIfStalled / scheduleReconnect only record the target and never open a socket", () => {
+    const h = createFakeMseHarness();
+    const ctrl = createMseDualSlotSessionController({ adapter: h.adapter, jitterSeed: 0 });
+    ctrl.suspend();
+
+    ctrl.connectStream("garagem_sub", { isCameraOrModeSwitch: true });
+    ctrl.connectStream("garagem", { forceReset: true });
+    ctrl.recoverIfStalled("garagem");
+    ctrl.scheduleReconnect(true);
+    ctrl.scheduleReconnect(false);
+
+    expect(h.webSockets.length).toBe(0);
+    expect(h.timers.size).toBe(0);
+    expect(ctrl.getSnapshot().currentStreamUrl).toBe("garagem");
+    expect(ctrl.getSnapshot().suspended).toBe(true);
+  });
+
+  test("resume() reconnects once to the latest desired stream and plays again", () => {
+    const h = createFakeMseHarness();
+    const ctrl = createMseDualSlotSessionController({ adapter: h.adapter, jitterSeed: 0 });
+    ctrl.connectStream("garagem_sub", { isCameraOrModeSwitch: true });
+    handshake(h.webSockets[0]);
+    ctrl.suspend();
+    // A quality switch (sub -> main) arrives while parked.
+    ctrl.connectStream("garagem", { isCameraOrModeSwitch: true });
+    expect(h.webSockets.length).toBe(1);
+
+    ctrl.resume();
+    expect(ctrl.getSnapshot().suspended).toBe(false);
+    expect(h.webSockets.length).toBe(2);
+    expect(h.webSockets[1].url).toBe("ws://nvr.local/live/mse/api/ws?src=garagem");
+    handshake(h.webSockets[1]);
+    expect(ctrl.getSnapshot().mseReady).toBe(true);
+
+    // Idempotent: a second resume() does not open another socket.
+    ctrl.resume();
+    expect(h.webSockets.length).toBe(2);
+  });
+
+  test("resume() without any recorded stream only clears the parked flag", () => {
+    const h = createFakeMseHarness();
+    const ctrl = createMseDualSlotSessionController({ adapter: h.adapter, jitterSeed: 0 });
+    ctrl.suspend();
+    ctrl.resume();
+    expect(ctrl.getSnapshot().suspended).toBe(false);
+    expect(h.webSockets.length).toBe(0);
+  });
+
+  test("a late socket close from the parked session does not schedule a reconnect", () => {
+    const h = createFakeMseHarness();
+    const ctrl = createMseDualSlotSessionController({ adapter: h.adapter, jitterSeed: 0 });
+    ctrl.connectStream("garagem_sub", { isCameraOrModeSwitch: true });
+    const ws = h.webSockets[0];
+    const onclose = ws.onclose;
+    ctrl.suspend();
+    onclose?.();
+    expect(h.timers.size).toBe(0);
+    expect(h.webSockets.length).toBe(1);
+  });
+
+  test("cleanupAll() clears the parked flag so a remounted player can connect again", () => {
+    const h = createFakeMseHarness();
+    const ctrl = createMseDualSlotSessionController({ adapter: h.adapter, jitterSeed: 0 });
+    ctrl.suspend();
+    ctrl.cleanupAll();
+    expect(ctrl.getSnapshot().suspended).toBe(false);
+    ctrl.connectStream("garagem_sub", { isCameraOrModeSwitch: true });
+    expect(h.webSockets.length).toBe(1);
+  });
+});

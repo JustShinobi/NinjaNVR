@@ -664,6 +664,8 @@ export interface MseDualSlotControllerSnapshot {
   streamDisconnected: boolean;
   retryCount: number;
   currentStreamUrl: string;
+  /** `true` while decoding is parked by `suspend()` (tile off-screen or tab hidden). */
+  suspended: boolean;
   machineState: DualSlotSnapshot;
 }
 
@@ -959,6 +961,7 @@ export class MseDualSlotSessionController {
   private retryCount = 0;
   private currentStreamUrl = "";
   private cleanedUp = false;
+  private suspended = false;
 
   private slotCleanups: [(() => void) | null, (() => void) | null] = [
     null,
@@ -989,6 +992,7 @@ export class MseDualSlotSessionController {
       streamDisconnected: this.streamDisconnected,
       retryCount: this.retryCount,
       currentStreamUrl: this.currentStreamUrl,
+      suspended: this.suspended,
       machineState: this.slotMachine.getState(),
     };
   }
@@ -1051,7 +1055,7 @@ export class MseDualSlotSessionController {
   }
 
   public scheduleReconnect(immediate = false): void {
-    if (this.cleanedUp) return;
+    if (this.cleanedUp || this.suspended) return;
     const jitterMs = this.resolveJitterSeed();
     if (immediate) {
       this.clearReconnectTimer();
@@ -1088,6 +1092,7 @@ export class MseDualSlotSessionController {
     streamOrWsUrl: string,
     sessionId?: number
   ): void {
+    if (this.suspended) return;
     this.cleanedUp = false;
     const resolvedSessionId =
       sessionId ?? this.slotMachine.getState().slots[slot].sessionId;
@@ -1505,10 +1510,15 @@ export class MseDualSlotSessionController {
     wsUrl: string,
     options?: { forceReset?: boolean; isCameraOrModeSwitch?: boolean }
   ): void {
-    this.cleanedUp = false;
     const trimmed = wsUrl.trim();
     if (!trimmed) return;
     this.currentStreamUrl = trimmed;
+    if (this.suspended) {
+      // Parked: only remember the latest desired stream so `resume()` reconnects to it.
+      this.notify();
+      return;
+    }
+    this.cleanedUp = false;
 
     if (options?.forceReset) {
       this.retryCount = 0;
@@ -1552,6 +1562,7 @@ export class MseDualSlotSessionController {
     const targetUrl = (wsUrl ?? this.currentStreamUrl).trim();
     if (!targetUrl) return;
     this.currentStreamUrl = targetUrl;
+    if (this.suspended) return;
 
     if (
       !this.mseReady ||
@@ -1597,7 +1608,41 @@ export class MseDualSlotSessionController {
     }
   }
 
+  /**
+   * Parks decoding without forgetting the desired stream: captures the last frame for the poster,
+   * closes both slot WebSockets/MediaSources and cancels reconnect timers. While suspended,
+   * `connectStream`, `recoverIfStalled` and `scheduleReconnect` only record the target stream.
+   */
+  public suspend(): void {
+    if (this.suspended) return;
+    this.suspended = true;
+    this.teardownSlots();
+    this.emitState();
+  }
+
+  /** Leaves the suspended state and reconnects to the latest desired stream, if any. */
+  public resume(): void {
+    if (!this.suspended) return;
+    this.suspended = false;
+    this.cleanedUp = false;
+    if (this.currentStreamUrl) {
+      this.connectStream(this.currentStreamUrl, { isCameraOrModeSwitch: true });
+      return;
+    }
+    this.emitState();
+  }
+
+  public isSuspended(): boolean {
+    return this.suspended;
+  }
+
   public cleanupAll(): void {
+    this.suspended = false;
+    this.teardownSlots();
+    this.emitState();
+  }
+
+  private teardownSlots(): void {
     this.cleanedUp = true;
     this.clearReconnectTimer();
     this.clearSlotTeardownTimer(0);
@@ -1611,7 +1656,7 @@ export class MseDualSlotSessionController {
     this.streamDisconnected = false;
     this.outgoingSlot = null;
     this.activeSlot = 0;
-    this.emitState();
+    this.retryCount = 0;
   }
 }
 
