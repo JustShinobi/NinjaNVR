@@ -367,7 +367,9 @@ jobs:
             clang \
             lld \
             llvm \
-            nsis
+            nsis \
+            pkg-config \
+            libayatana-appindicator3-dev
 
           if ! command -v clang-cl >/dev/null 2>&1; then
             sudo ln -sf "$(command -v clang)" /usr/local/bin/clang-cl
@@ -391,9 +393,10 @@ jobs:
           sudo chmod 0755 /usr/local/bin/cargo-xwin
           rm -f "${ARCHIVE}"
 
-          for req in cargo-xwin makensis clang clang-cl lld-link llvm-lib llvm-rc; do
+          for req in cargo-xwin makensis clang clang-cl lld-link llvm-lib llvm-rc pkg-config; do
             command -v "${req}"
           done
+          pkg-config --exists ayatana-appindicator3-0.1
           cargo-xwin --version
           makensis -VERSION
 
@@ -421,6 +424,8 @@ jobs:
           mkdir -p release
           PORTABLE="NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-portable.exe"
           SETUP="NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-setup.exe"
+          PORTABLE_LATEST="NinjaNVR-Console-windows-x64-portable.exe"
+          SETUP_LATEST="NinjaNVR-Console-windows-x64-setup.exe"
           SUMS="NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-SHA256SUMS.txt"
 
           bun run --cwd web build
@@ -431,6 +436,7 @@ jobs:
             --config "{\"version\":\"${RELEASE_VERSION}\",\"build\":{\"beforeBuildCommand\":\"\"}}" \
             --no-bundle
           cp -f target/x86_64-pc-windows-msvc/release/ninjanvr-console.exe "release/${PORTABLE}"
+          cp -f "release/${PORTABLE}" "release/${PORTABLE_LATEST}"
 
           bun ./web/node_modules/@tauri-apps/cli/tauri.js build \
             --runner cargo-xwin \
@@ -438,10 +444,11 @@ jobs:
             --config "{\"version\":\"${RELEASE_VERSION}\",\"build\":{\"beforeBuildCommand\":\"\"}}" \
             --bundles nsis
           cp -f "target/x86_64-pc-windows-msvc/release/bundle/nsis/NinjaNVR Console_${RELEASE_VERSION}_x64-setup.exe" "release/${SETUP}"
+          cp -f "release/${SETUP}" "release/${SETUP_LATEST}"
 
           (
             cd release
-            sha256sum "${PORTABLE}" "${SETUP}" > "${SUMS}"
+            sha256sum "${PORTABLE}" "${SETUP}" "${PORTABLE_LATEST}" "${SETUP_LATEST}" > "${SUMS}"
           )
           cat "release/${SUMS}"
 
@@ -454,6 +461,8 @@ jobs:
           gh release upload "${RELEASE_TAG}" \
             "release/NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-portable.exe" \
             "release/NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-setup.exe" \
+            "release/NinjaNVR-Console-windows-x64-portable.exe" \
+            "release/NinjaNVR-Console-windows-x64-setup.exe" \
             "release/NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-SHA256SUMS.txt" \
             --clobber
 

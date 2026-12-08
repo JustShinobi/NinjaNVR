@@ -3,17 +3,30 @@
 NinjaNVR is a self-hosted network video recorder with a Rust backend and a React console. It records camera streams, detects and tracks objects locally, and brings live video, recordings, alerts, and camera controls into one interface.
 
 [![CI](https://github.com/JustShinobi/NinjaNVR/actions/workflows/ci.yml/badge.svg)](https://github.com/JustShinobi/NinjaNVR/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/JustShinobi/NinjaNVR?include_prereleases&label=release)](https://github.com/JustShinobi/NinjaNVR/releases)
+[![Latest Release](https://img.shields.io/github/v/release/JustShinobi/NinjaNVR?label=latest%20release)](https://github.com/JustShinobi/NinjaNVR/releases/latest)
+[![Pre-Release](https://img.shields.io/github/v/release/JustShinobi/NinjaNVR?include_prereleases&label=pre-release)](https://github.com/JustShinobi/NinjaNVR/releases)
+[![Windows Console](https://img.shields.io/badge/Windows_x64-Desktop_Console-0078D4?logo=windows)](https://github.com/JustShinobi/NinjaNVR/releases/latest)
 [![Container](https://img.shields.io/badge/ghcr.io-justshinobi%2Fninjanvr-blue?logo=docker)](https://github.com/JustShinobi/NinjaNVR/pkgs/container/ninjanvr)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 
-[Quickstart](#quickstart) · [Features](#features) · [Recent additions](#recent-additions) · [Hardware](#hardware) · [Build from source](#build-from-source)
+[Download](#download) · [Quickstart](#quickstart) · [Features](#features) · [Recent additions](#recent-additions) · [Hardware](#hardware) · [Build from source](#build-from-source)
 
 <p align="center">
   <img src="docs/public/assets/hero-showcase.gif" alt="NinjaNVR live view, floorplan, event review, and dataset editor" width="100%" />
 </p>
 
 The NVR runs on your own hardware. Object detection uses OpenVINO or ONNX Runtime; recordings and event data stay on local storage unless you configure backups or external integrations. Optional image verification and dataset annotation can use Ollama, OpenAI, or Gemini.
+
+## Download
+
+| Component | Artifact / Image | Download / Reference |
+| :--- | :--- | :--- |
+| **Windows Desktop Console (Installer)** | NSIS x64 setup (`currentUser`) | [**Download Latest Installer (`.exe`)**](https://github.com/JustShinobi/NinjaNVR/releases/latest/download/NinjaNVR-Console-windows-x64-setup.exe) |
+| **Windows Desktop Console (Portable)** | Standalone x64 executable | [**Download Latest Portable (`.exe`)**](https://github.com/JustShinobi/NinjaNVR/releases/latest/download/NinjaNVR-Console-windows-x64-portable.exe) |
+| **NVR Server Container** | Linux `amd64` OCI image | `ghcr.io/justshinobi/ninjanvr:latest` ([GHCR packages](https://github.com/JustShinobi/NinjaNVR/pkgs/container/ninjanvr)) |
+| **Release Notes & SHA-256 Checksums** | Stable (`Latest`) & `dev` RCs | [Latest Stable Release](https://github.com/JustShinobi/NinjaNVR/releases/latest) · [All Releases & Pre-Releases](https://github.com/JustShinobi/NinjaNVR/releases) |
+
+The Windows Desktop Console (`ninjanvr-desktop`, built on Tauri v2) connects to one or more NinjaNVR servers with Windows DPAPI-encrypted credentials, SHA-256 TOFU certificate pinning for self-signed LAN servers, OIDC/SSO sign-in, multi-monitor video-wall windows, 24/7 display sleep inhibition, and built-in self-updates verified against GitHub Release `SHA256SUMS.txt`.
 
 ## Quickstart
 
@@ -136,6 +149,7 @@ crates/
   ninjanvr-vod/       MP4/HLS playback remuxing
   ninjanvr-comms/     WebSocket updates and MQTT
   ninjanvr-server/    HTTP/TLS API, camera drivers, and pipeline orchestration
+  ninjanvr-desktop/   Tauri v2 Windows desktop and multi-monitor video-wall console
 web/                  React and TypeScript console
 scripts/ai/           Dataset preparation and model training
 ```
