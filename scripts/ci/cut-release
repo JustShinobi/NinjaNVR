@@ -108,7 +108,19 @@ def parse_commit(sha: str, subject: str, body: str = "") -> CommitEntry:
 
 def collect_commits(rev_range: str) -> list[CommitEntry]:
     raw = run(
-        ["git", "log", rev_range, "--no-merges", "--pretty=format:%h%x1f%s%x1f%b%x1e"],
+        [
+            "git",
+            "log",
+            rev_range,
+            "--no-merges",
+            "--pretty=format:%h%x1f%s%x1f%b%x1e",
+            "--",
+            ".",
+            ":(exclude)crates/ninjanvr-desktop",
+            ":(exclude)scripts/desktop",
+            ":(exclude)scripts/ci/cut-desktop-release",
+            ":(exclude).github/workflows/release-desktop.yml",
+        ],
         check=False,
     )
     commits: list[CommitEntry] = []
@@ -124,7 +136,10 @@ def collect_commits(rev_range: str) -> list[CommitEntry]:
         body = fields[2].strip() if len(fields) > 2 else ""
         if not sha or not subj:
             continue
-        if subj.startswith("chore(release):") or "[skip release]" in subj:
+        if (
+            subj.startswith(("chore(release):", "chore(desktop-release):"))
+            or "[skip release]" in subj
+        ):
             continue
         commits.append(parse_commit(sha, subj, body))
     return commits
@@ -332,7 +347,7 @@ def update_version_manifests(next_version: str) -> list[str]:
     if cargo_lock_path.exists():
         cargo_lock = cargo_lock_path.read_text(encoding="utf-8")
         cargo_lock_updated = re.sub(
-            r'(name = "ninjanvr(?:-[a-z0-9_]+)?"\nversion = )"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?"',
+            r'(name = "ninjanvr(?:-(?!desktop")[a-z0-9_]+)?"\nversion = )"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?"',
             rf'\g<1>"{next_version}"',
             cargo_lock,
         )
@@ -376,7 +391,10 @@ def get_rc_tags_to_prune(next_tag: str, is_prerelease: bool) -> list[str]:
 def main() -> int:
     os.environ["NINJANVR_RELEASE_BOT"] = "1"
     head_subject = run(["git", "log", "-1", "--pretty=%s"])
-    if head_subject.startswith("chore(release):") or "[skip release]" in head_subject:
+    if (
+        head_subject.startswith(("chore(release):", "chore(desktop-release):"))
+        or "[skip release]" in head_subject
+    ):
         print(f"Skipping release cut on release commit: {head_subject}")
         write_output("release_created", "false")
         return 0
@@ -426,6 +444,8 @@ def main() -> int:
         run(["git", "tag", "-a", next_tag, "-m", f"chore(release): {next_tag}"])
         run(["git", "push", "origin", next_tag])
     else:
+        run(["git", "fetch", "origin", branch, "--tags"])
+        run(["git", "checkout", "-B", branch, f"origin/{branch}"])
         next_version = target_stable_version
         next_tag = f"v{next_version}"
         print(
@@ -465,6 +485,7 @@ def main() -> int:
         run(["git", "tag", "-a", next_tag, "-m", f"chore(release): {next_tag}"])
         run(["git", "push", "origin", f"HEAD:{branch}"])
         run(["git", "push", "origin", next_tag])
+        subprocess.run(["git", "fetch", "origin", "dev"], check=False)
         subprocess.run(["git", "push", "origin", "HEAD:refs/heads/dev"], check=False)
 
     notes_file = Path("/tmp/ninjanvr-release-notes.md")

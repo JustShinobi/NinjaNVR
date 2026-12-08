@@ -1612,8 +1612,8 @@ mod tests {
         };
         let setup_hash = sha256_hex(&setup_bytes);
         let sums_body = format!(
-            "{portable_hash}  NinjaNVR-Console-2.3.0-rc.24-windows-x64-portable.exe\n\
-             {setup_hash}  NinjaNVR-Console-2.3.0-rc.24-windows-x64-setup.exe\n"
+            "{portable_hash}  NinjaNVR-Console-0.2.0-rc.1-windows-x64-portable.exe\n\
+             {setup_hash}  NinjaNVR-Console-0.2.0-rc.1-windows-x64-setup.exe\n"
         );
         let portable_len = portable_bytes.len() as u64;
         let setup_len = setup_bytes.len() as u64;
@@ -1626,25 +1626,25 @@ mod tests {
                     let b = base.clone();
                     async move {
                         axum::Json(json!([{
-                            "tag_name": "v2.3.0-rc.24",
+                            "tag_name": "desktop-v0.2.0-rc.1",
                             "draft": false,
                             "prerelease": true,
                             "published_at": "2026-12-08T21:00:00Z",
-                            "html_url": "https://github.com/JustShinobi/NinjaNVR/releases/tag/v2.3.0-rc.24",
+                            "html_url": "https://github.com/JustShinobi/NinjaNVR/releases/tag/desktop-v0.2.0-rc.1",
                             "body": "### Features\n- Self-update pipeline",
                             "assets": [
                                 {
-                                    "name": "NinjaNVR-Console-2.3.0-rc.24-windows-x64-portable.exe",
+                                    "name": "NinjaNVR-Console-0.2.0-rc.1-windows-x64-portable.exe",
                                     "browser_download_url": format!("{b}/dl/portable.exe"),
                                     "size": portable_len
                                 },
                                 {
-                                    "name": "NinjaNVR-Console-2.3.0-rc.24-windows-x64-setup.exe",
+                                    "name": "NinjaNVR-Console-0.2.0-rc.1-windows-x64-setup.exe",
                                     "browser_download_url": format!("{b}/dl/setup.exe"),
                                     "size": setup_len
                                 },
                                 {
-                                    "name": "NinjaNVR-Console-2.3.0-rc.24-windows-x64-SHA256SUMS.txt",
+                                    "name": "NinjaNVR-Console-0.2.0-rc.1-windows-x64-SHA256SUMS.txt",
                                     "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
                                     "size": sums_len
                                 }
@@ -1711,7 +1711,7 @@ mod tests {
             allow_loopback_http: true,
             require_pe_mz_header: true,
         });
-        state.set_app_version("2.3.0-rc.23".to_string()).await;
+        state.set_app_version("0.1.0-rc.1".to_string()).await;
 
         let captured = Arc::new(Mutex::new(None));
         state
@@ -1770,7 +1770,7 @@ mod tests {
         let check_json: serde_json::Value = check_resp.json().await.unwrap();
         assert_eq!(check_json["update"]["phase"], "available");
         assert_eq!(check_json["update"]["install_mode"], "portable");
-        assert_eq!(check_json["update"]["available"]["version"], "2.3.0-rc.24");
+        assert_eq!(check_json["update"]["available"]["version"], "0.2.0-rc.1");
 
         let install_resp = client
             .post(format!("{gw_base}/__desktop/update/install"))
@@ -1855,7 +1855,7 @@ mod tests {
         assert_eq!(install_resp.status(), StatusCode::OK);
         let expected_installer = tmp_dir
             .join("upd-temp")
-            .join("NinjaNVR-Console-2.3.0-rc.24-windows-x64-setup.exe");
+            .join("NinjaNVR-Console-0.2.0-rc.1-windows-x64-setup.exe");
         assert_eq!(
             std::fs::read(&expected_installer).unwrap(),
             b"MZ-verified-nsis-setup-2.3.0-rc.24"
@@ -1883,17 +1883,17 @@ mod tests {
                 async move {
                     tokio::time::sleep(Duration::from_millis(180)).await;
                     axum::Json(json!([{
-                        "tag_name": "v2.3.0-rc.24",
+                        "tag_name": "desktop-v0.2.0-rc.1",
                         "draft": false,
                         "prerelease": true,
                         "assets": [
                             {
-                                "name": "NinjaNVR-Console-2.3.0-rc.24-windows-x64-portable.exe",
+                                "name": "NinjaNVR-Console-0.2.0-rc.1-windows-x64-portable.exe",
                                 "browser_download_url": format!("{b}/dl/p.exe"),
                                 "size": 1024
                             },
                             {
-                                "name": "NinjaNVR-Console-2.3.0-rc.24-windows-x64-SHA256SUMS.txt",
+                                "name": "NinjaNVR-Console-0.2.0-rc.1-windows-x64-SHA256SUMS.txt",
                                 "browser_download_url": format!("{b}/dl/sums.txt"),
                                 "size": 128
                             }

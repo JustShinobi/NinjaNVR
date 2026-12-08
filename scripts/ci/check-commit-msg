@@ -31,7 +31,9 @@ ALLOWED_TYPES = (
 STRICT_HEADER_RE = re.compile(
     rf"^({'|'.join(ALLOWED_TYPES)})\(([a-z0-9][a-z0-9_,-]*)\)(!)?:\s+([^\s].*)$"
 )
-RELEASE_COMMIT_RE = re.compile(r"^chore\(release\): v\d+\.\d+\.\d+(-rc\.\d+)?(\s+\[skip ci\])?$")
+RELEASE_COMMIT_RE = re.compile(
+    r"^chore\((?:desktop-)?release\): (?:desktop-)?v\d+\.\d+\.\d+(-rc\.\d+)?(\s+\[skip ci\])?$"
+)
 MERGE_COMMIT_RE = re.compile(
     r"^Merge (branch|remote-tracking branch|pull request) "
 )

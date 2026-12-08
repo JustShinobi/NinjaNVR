@@ -5,9 +5,9 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../.." && pwd)"
 cd -- "$repo_root"
 
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/ninjanvr-desktop/Cargo.toml | head -n 1)"
 if [ -z "$VERSION" ]; then
-  echo "ERROR: Could not resolve workspace version from Cargo.toml" >&2
+  echo "ERROR: Could not resolve desktop version from crates/ninjanvr-desktop/Cargo.toml" >&2
   exit 1
 fi
 

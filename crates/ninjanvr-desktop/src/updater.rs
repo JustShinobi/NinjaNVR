@@ -11,8 +11,9 @@ use tokio::io::AsyncWriteExt;
 use url::Url;
 
 pub const GITHUB_REPO_SLUG: &str = "JustShinobi/NinjaNVR";
+pub const DESKTOP_RELEASE_TAG_PREFIX: &str = "desktop-v";
 pub const DEFAULT_GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/JustShinobi/NinjaNVR/releases?per_page=30";
+    "https://api.github.com/repos/JustShinobi/NinjaNVR/releases?per_page=100";
 pub const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
 pub const MAX_BINARY_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 pub const BACKGROUND_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
@@ -367,6 +368,17 @@ fn truncate_release_notes(raw: Option<&str>) -> Option<String> {
     Some(out)
 }
 
+pub fn parse_desktop_release_tag(raw_tag: &str) -> Option<(String, ReleaseSemver)> {
+    let clean_ver = raw_tag.trim().strip_prefix(DESKTOP_RELEASE_TAG_PREFIX)?;
+    if !clean_ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || clean_ver != clean_ver.trim()
+    {
+        return None;
+    }
+    let semver = ReleaseSemver::parse(clean_ver)?;
+    Some((clean_ver.to_string(), semver))
+}
+
 pub(crate) fn select_best_release_candidate(
     releases: &[GitHubReleaseDto],
     current_version: &str,
@@ -385,7 +397,7 @@ pub(crate) fn select_best_release_candidate(
         if rel.draft {
             continue;
         }
-        let Some(rel_semver) = ReleaseSemver::parse(&rel.tag_name) else {
+        let Some((clean_ver, rel_semver)) = parse_desktop_release_tag(&rel.tag_name) else {
             continue;
         };
         let is_pre = rel.prerelease || rel_semver.is_prerelease();
@@ -420,12 +432,6 @@ pub(crate) fn select_best_release_candidate(
             continue;
         };
 
-        let clean_ver = rel
-            .tag_name
-            .trim()
-            .strip_prefix('v')
-            .unwrap_or_else(|| rel.tag_name.trim())
-            .to_string();
         let candidate = ResolvedReleaseCandidate {
             view: AvailableReleaseView {
                 tag_name: rel.tag_name.trim().to_string(),
@@ -1009,6 +1015,15 @@ mod tests {
         assert!(rc23.is_prerelease());
         assert!(ReleaseSemver::parse("not-a-version").is_none());
         assert!(ReleaseSemver::parse("1.2").is_none());
+
+        assert_eq!(
+            parse_desktop_release_tag("desktop-v0.1.0").unwrap().0,
+            "0.1.0"
+        );
+        assert!(parse_desktop_release_tag("v2.3.0").is_none());
+        assert!(parse_desktop_release_tag("desktop-latest").is_none());
+        assert!(parse_desktop_release_tag("desktop-v 0.1.0").is_none());
+        assert!(parse_desktop_release_tag("desktop-vv0.1.0").is_none());
     }
 
     #[test]
@@ -1085,9 +1100,38 @@ aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899  NinjaNVR-Conso
     }
 
     #[test]
-    fn select_best_candidate_skips_incomplete_ci_releases_and_matches_install_mode() {
-        let incomplete_rc25 = GitHubReleaseDto {
-            tag_name: "v2.3.0-rc.25".to_string(),
+    fn select_best_candidate_ignores_server_tags_and_incomplete_ci_releases() {
+        let server_release = GitHubReleaseDto {
+            tag_name: "v9.9.9".to_string(),
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            html_url: None,
+            body: Some("Server release must never match desktop updater".to_string()),
+            assets: vec![
+                GitHubAssetDto {
+                    name: "NinjaNVR-Console-9.9.9-windows-x64-portable.exe".to_string(),
+                    browser_download_url: "https://github.com/JustShinobi/NinjaNVR/releases/download/v9.9.9/NinjaNVR-Console-9.9.9-windows-x64-portable.exe".to_string(),
+                    size: 31_000_000,
+                },
+                GitHubAssetDto {
+                    name: "NinjaNVR-Console-9.9.9-windows-x64-SHA256SUMS.txt".to_string(),
+                    browser_download_url: "https://github.com/JustShinobi/NinjaNVR/releases/download/v9.9.9/NinjaNVR-Console-9.9.9-windows-x64-SHA256SUMS.txt".to_string(),
+                    size: 256,
+                },
+            ],
+        };
+        let rolling_alias = GitHubReleaseDto {
+            tag_name: "desktop-latest".to_string(),
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            html_url: None,
+            body: None,
+            assets: Vec::new(),
+        };
+        let incomplete_rc2 = GitHubReleaseDto {
+            tag_name: "desktop-v0.2.0-rc.2".to_string(),
             draft: false,
             prerelease: true,
             published_at: None,
@@ -1095,49 +1139,50 @@ aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899  NinjaNVR-Conso
             body: Some("Windows job still building...".to_string()),
             assets: Vec::new(),
         };
-        let complete_rc24 = GitHubReleaseDto {
-            tag_name: "v2.3.0-rc.24".to_string(),
+        let complete_rc1 = GitHubReleaseDto {
+            tag_name: "desktop-v0.2.0-rc.1".to_string(),
             draft: false,
             prerelease: true,
             published_at: Some("2026-12-08T20:00:00Z".to_string()),
             html_url: Some(
-                "https://github.com/JustShinobi/NinjaNVR/releases/tag/v2.3.0-rc.24".to_string(),
+                "https://github.com/JustShinobi/NinjaNVR/releases/tag/desktop-v0.2.0-rc.1"
+                    .to_string(),
             ),
             body: Some("### Features\n- Self-update support".to_string()),
             assets: vec![
                 GitHubAssetDto {
-                    name: "NinjaNVR-Console-2.3.0-rc.24-windows-x64-portable.exe".to_string(),
-                    browser_download_url: "https://github.com/JustShinobi/NinjaNVR/releases/download/v2.3.0-rc.24/NinjaNVR-Console-2.3.0-rc.24-windows-x64-portable.exe".to_string(),
+                    name: "NinjaNVR-Console-0.2.0-rc.1-windows-x64-portable.exe".to_string(),
+                    browser_download_url: "https://github.com/JustShinobi/NinjaNVR/releases/download/desktop-v0.2.0-rc.1/NinjaNVR-Console-0.2.0-rc.1-windows-x64-portable.exe".to_string(),
                     size: 31_000_000,
                 },
                 GitHubAssetDto {
-                    name: "NinjaNVR-Console-2.3.0-rc.24-windows-x64-setup.exe".to_string(),
-                    browser_download_url: "https://github.com/JustShinobi/NinjaNVR/releases/download/v2.3.0-rc.24/NinjaNVR-Console-2.3.0-rc.24-windows-x64-setup.exe".to_string(),
+                    name: "NinjaNVR-Console-0.2.0-rc.1-windows-x64-setup.exe".to_string(),
+                    browser_download_url: "https://github.com/JustShinobi/NinjaNVR/releases/download/desktop-v0.2.0-rc.1/NinjaNVR-Console-0.2.0-rc.1-windows-x64-setup.exe".to_string(),
                     size: 24_000_000,
                 },
                 GitHubAssetDto {
-                    name: "NinjaNVR-Console-2.3.0-rc.24-windows-x64-SHA256SUMS.txt".to_string(),
-                    browser_download_url: "https://github.com/JustShinobi/NinjaNVR/releases/download/v2.3.0-rc.24/NinjaNVR-Console-2.3.0-rc.24-windows-x64-SHA256SUMS.txt".to_string(),
+                    name: "NinjaNVR-Console-0.2.0-rc.1-windows-x64-SHA256SUMS.txt".to_string(),
+                    browser_download_url: "https://github.com/JustShinobi/NinjaNVR/releases/download/desktop-v0.2.0-rc.1/NinjaNVR-Console-0.2.0-rc.1-windows-x64-SHA256SUMS.txt".to_string(),
                     size: 256,
                 },
             ],
         };
 
-        let releases = vec![incomplete_rc25, complete_rc24];
+        let releases = vec![server_release, rolling_alias, incomplete_rc2, complete_rc1];
         let portable = select_best_release_candidate(
             &releases,
-            "2.3.0-rc.23",
+            "0.1.0",
             true,
             DesktopInstallMode::Portable,
             false,
         )
         .unwrap();
-        assert_eq!(portable.view.version, "2.3.0-rc.24");
+        assert_eq!(portable.view.version, "0.2.0-rc.1");
         assert!(portable.view.asset_name.ends_with("-portable.exe"));
 
         let nsis = select_best_release_candidate(
             &releases,
-            "2.3.0-rc.23",
+            "0.1.0",
             true,
             DesktopInstallMode::NsisInstaller,
             false,
@@ -1148,7 +1193,7 @@ aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899  NinjaNVR-Conso
         assert!(
             select_best_release_candidate(
                 &releases,
-                "2.3.0-rc.23",
+                "0.1.0",
                 false,
                 DesktopInstallMode::Portable,
                 false,

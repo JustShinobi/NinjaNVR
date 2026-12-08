@@ -9,7 +9,11 @@ on:
       - '**.md'
       - 'docs/**'
       - '.github/workflows/docs.yml'
+      - '.github/workflows/release-desktop.yml'
       - '.github/ISSUE_TEMPLATE/**'
+      - 'crates/ninjanvr-desktop/**'
+      - 'scripts/desktop/**'
+      - 'scripts/ci/cut-desktop-release'
   workflow_dispatch:
     inputs:
       publish_tag:
@@ -30,6 +34,7 @@ jobs:
     name: Verify Workspace Gate (Rust + Web + Privacy)
     if: >-
       !startsWith(github.event.head_commit.message, 'chore(release):') &&
+      !startsWith(github.event.head_commit.message, 'chore(desktop-release):') &&
       (github.event_name == 'push' || inputs.publish_tag == '')
     runs-on: ubuntu-26.04
     timeout-minutes: 25
@@ -91,6 +96,9 @@ jobs:
     if: needs.verify.result == 'success'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    concurrency:
+      group: release-cut-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
@@ -315,156 +323,6 @@ jobs:
               else:
                   print(f"Could not delete GHCR package version {vid} (tags={tags}): {del_res.stderr.strip()}")
           PY
-
-  publish-windows-desktop:
-    name: Cross-Compile & Attach Windows Tauri Desktop Binaries
-    needs: [cut-release]
-    if: >-
-      always() &&
-      (
-        needs.cut-release.outputs.release_created == 'true' ||
-        (github.event_name == 'workflow_dispatch' && inputs.publish_tag != '')
-      )
-    runs-on: ubuntu-26.04
-    timeout-minutes: 25
-    permissions:
-      contents: write
-    steps:
-      - name: Resolve target release tag and version
-        id: resolve
-        env:
-          CUT_TAG: ${{ needs.cut-release.outputs.tag_name }}
-          INPUT_PUBLISH_TAG: ${{ inputs.publish_tag }}
-        run: |
-          TAG="${CUT_TAG:-${INPUT_PUBLISH_TAG}}"
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Invalid release tag format: ${TAG}" >&2
-            exit 1
-          fi
-          VER="${TAG#v}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.resolve.outputs.tag }}
-          persist-credentials: false
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.4.4"
-
-      - name: Install web dependencies
-        run: bun install --cwd web --frozen-lockfile
-
-      - name: Install Linux -> Windows cross-compile toolchain (Clang/LLD/NSIS + cargo-xwin)
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang \
-            lld \
-            llvm \
-            nsis \
-            pkg-config \
-            libayatana-appindicator3-dev
-
-          if ! command -v clang-cl >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v clang)" /usr/local/bin/clang-cl
-          fi
-          for tool in lld-link llvm-lib llvm-rc llvm-readobj; do
-            if ! command -v "${tool}" >/dev/null 2>&1; then
-              ver_bin="$(compgen -c "${tool}-" | sort -V | tail -n 1 || true)"
-              if [ -n "${ver_bin}" ]; then
-                sudo ln -sf "$(command -v "${ver_bin}")" "/usr/local/bin/${tool}"
-              fi
-            fi
-          done
-
-          CARGO_XWIN_VER="v0.23.1"
-          CARGO_XWIN_SHA256="c492c6dfb7e5ac0eee586b796e0fc950ba13077e7f0bbb046f445d71790d5360"
-          ARCHIVE="/tmp/cargo-xwin-${CARGO_XWIN_VER}.tar.gz"
-          curl -fsSL --retry 3 -o "${ARCHIVE}" \
-            "https://github.com/rust-cross/cargo-xwin/releases/download/${CARGO_XWIN_VER}/cargo-xwin-${CARGO_XWIN_VER}.x86_64-unknown-linux-musl.tar.gz"
-          echo "${CARGO_XWIN_SHA256}  ${ARCHIVE}" | sha256sum -c -
-          sudo tar -zxf "${ARCHIVE}" -C /usr/local/bin cargo-xwin
-          sudo chmod 0755 /usr/local/bin/cargo-xwin
-          rm -f "${ARCHIVE}"
-
-          for req in cargo-xwin makensis clang clang-cl lld-link llvm-lib llvm-rc pkg-config; do
-            command -v "${req}"
-          done
-          pkg-config --exists ayatana-appindicator3-0.1
-          cargo-xwin --version
-          makensis -VERSION
-
-      - name: Install Rust toolchain (MSVC x64 target)
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Cache Windows SDK (cargo-xwin) and Tauri NSIS plugins
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: |
-            ~/.cache/cargo-xwin
-            ~/.cache/tauri
-          key: windows-xwin-nsis-v1-cargo-xwin-0.23.1
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Cross-compile Windows Portable .exe and NSIS Setup .exe
-        env:
-          RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          PORTABLE="NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-portable.exe"
-          SETUP="NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-setup.exe"
-          PORTABLE_LATEST="NinjaNVR-Console-windows-x64-portable.exe"
-          SETUP_LATEST="NinjaNVR-Console-windows-x64-setup.exe"
-          SUMS="NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-SHA256SUMS.txt"
-
-          bun run --cwd web build
-
-          bun ./web/node_modules/@tauri-apps/cli/tauri.js build \
-            --runner cargo-xwin \
-            --target x86_64-pc-windows-msvc \
-            --config "{\"version\":\"${RELEASE_VERSION}\",\"build\":{\"beforeBuildCommand\":\"\"}}" \
-            --no-bundle
-          cp -f target/x86_64-pc-windows-msvc/release/ninjanvr-console.exe "release/${PORTABLE}"
-          cp -f "release/${PORTABLE}" "release/${PORTABLE_LATEST}"
-
-          bun ./web/node_modules/@tauri-apps/cli/tauri.js build \
-            --runner cargo-xwin \
-            --target x86_64-pc-windows-msvc \
-            --config "{\"version\":\"${RELEASE_VERSION}\",\"build\":{\"beforeBuildCommand\":\"\"}}" \
-            --bundles nsis
-          cp -f "target/x86_64-pc-windows-msvc/release/bundle/nsis/NinjaNVR Console_${RELEASE_VERSION}_x64-setup.exe" "release/${SETUP}"
-          cp -f "release/${SETUP}" "release/${SETUP_LATEST}"
-
-          (
-            cd release
-            sha256sum "${PORTABLE}" "${SETUP}" "${PORTABLE_LATEST}" "${SETUP_LATEST}" > "${SUMS}"
-          )
-          cat "release/${SUMS}"
-
-      - name: Attach Windows artifacts to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
-          RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
-        run: |
-          gh release upload "${RELEASE_TAG}" \
-            "release/NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-portable.exe" \
-            "release/NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-setup.exe" \
-            "release/NinjaNVR-Console-windows-x64-portable.exe" \
-            "release/NinjaNVR-Console-windows-x64-setup.exe" \
-            "release/NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-SHA256SUMS.txt" \
-            --clobber
 
   gitops-bump:
     name: Promote Release Tag to GitOps

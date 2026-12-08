@@ -24,7 +24,9 @@ concurrency:
 jobs:
   verify:
     name: Verify Workspace (Rust + Web + Privacy)
-    if: "!startsWith(github.event.head_commit.message, 'chore(release):')"
+    if: >-
+      !startsWith(github.event.head_commit.message, 'chore(release):') &&
+      !startsWith(github.event.head_commit.message, 'chore(desktop-release):')
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     permissions:

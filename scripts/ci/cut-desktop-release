@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""
+Independent SemVer Release Generator for NinjaNVR Desktop Console (`desktop-v*`):
+- Completely decoupled from server container tags (`v*`) so server releases do
+  not carry desktop binaries and desktop-only updates do not trigger server releases.
+- Tags use `desktop-vMAJOR.MINOR.PATCH` (stable) and `desktop-vMAJOR.MINOR.PATCH-rc.N`
+  (pre-release on `dev`), keeping `crates/ninjanvr-desktop/Cargo.toml`,
+  `crates/ninjanvr-desktop/tauri.conf.json`, and `ninjanvr-desktop` in `Cargo.lock`
+  synchronized on stable cuts.
+"""
+
+from dataclasses import dataclass
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+STABLE_TAG_RE = re.compile(r"^desktop-v(\d+)\.(\d+)\.(\d+)$")
+RC_TAG_RE = re.compile(r"^desktop-v(\d+)\.(\d+)\.(\d+)-rc\.(\d+)$")
+CONVENTIONAL_RE = re.compile(r"^([a-z]+)(?:\(([^)]+)\))?(!)?:\s+(.+)$")
+BREAKING_FOOTER_RE = re.compile(r"(?m)^BREAKING[ -]CHANGE:\s+")
+CARGO_PKG_VER_RE = re.compile(r'(?ms)^\[package\]\s+.*?^version\s*=\s*"([^"]+)"')
+MAX_DESKTOP_RCS_TO_KEEP = 5
+DESKTOP_PATHS = [
+    "crates/ninjanvr-desktop",
+    "web",
+    "scripts/desktop",
+    ".github/workflows/release-desktop.yml",
+]
+
+
+@dataclass(frozen=True)
+class CommitEntry:
+    sha: str
+    subject: str
+    commit_type: str
+    scope: str
+    description: str
+    is_breaking: bool
+
+
+def run(cmd: list[str], check: bool = True) -> str:
+    res = subprocess.run(cmd, capture_output=True, text=True, check=check)
+    return res.stdout.strip()
+
+
+def write_output(key: str, val: str) -> None:
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as f:
+            f.write(f"{key}={val}\n")
+
+
+def get_desktop_tags() -> list[str]:
+    out = run(["git", "tag", "-l", "desktop-v*"], check=False)
+    return [t.strip() for t in out.splitlines() if t.strip()]
+
+
+def read_manifest_desktop_version() -> str:
+    text = Path("crates/ninjanvr-desktop/Cargo.toml").read_text(encoding="utf-8")
+    m = CARGO_PKG_VER_RE.search(text)
+    if not m:
+        raise RuntimeError("Missing version in crates/ninjanvr-desktop/Cargo.toml")
+    return m.group(1)
+
+
+def get_latest_stable_desktop_tag(tags: list[str]) -> tuple[str | None, int, int, int]:
+    stable = []
+    for t in tags:
+        m = STABLE_TAG_RE.match(t)
+        if m:
+            stable.append((int(m.group(1)), int(m.group(2)), int(m.group(3)), t))
+    if not stable:
+        ver = read_manifest_desktop_version().split("-", 1)[0]
+        parts = [int(x) for x in ver.split(".")]
+        return (None, parts[0], parts[1], parts[2])
+    stable.sort()
+    maj, min_, pat, tag = stable[-1]
+    return (tag, maj, min_, pat)
+
+
+def parse_commit(sha: str, subject: str, body: str = "") -> CommitEntry:
+    m = CONVENTIONAL_RE.match(subject)
+    breaking = bool(BREAKING_FOOTER_RE.search(body)) or "[major]" in subject.lower()
+    if not m:
+        return CommitEntry(sha, subject, "other", "", subject, breaking)
+    ctype, scope, bang, desc = m.groups()
+    return CommitEntry(
+        sha=sha,
+        subject=subject,
+        commit_type=ctype,
+        scope=(scope or "").strip(),
+        description=desc.strip(),
+        is_breaking=bool(bang) or breaking,
+    )
+
+
+def collect_desktop_commits(rev_range: str | None) -> list[CommitEntry]:
+    cmd = ["git", "log", "--no-merges", "--pretty=format:%h%x1f%s%x1f%b%x1e"]
+    if rev_range:
+        cmd.insert(2, rev_range)
+    else:
+        cmd.extend(["-n", "15"])
+    cmd.extend(["--", *DESKTOP_PATHS])
+    raw = run(cmd, check=False)
+    commits: list[CommitEntry] = []
+    for record in raw.split("\x1e"):
+        record = record.strip()
+        if not record:
+            continue
+        fields = record.split("\x1f")
+        if len(fields) < 2:
+            continue
+        sha, subj = fields[0].strip(), fields[1].strip()
+        body = fields[2].strip() if len(fields) > 2 else ""
+        if not sha or not subj:
+            continue
+        if subj.startswith(("chore(release):", "chore(desktop-release):")) or "[skip release]" in subj:
+            continue
+        commits.append(parse_commit(sha, subj, body))
+    return commits
+
+
+def compute_next_stable_version(
+    major: int, minor: int, patch: int, commits: list[CommitEntry]
+) -> str:
+    has_breaking = any(c.is_breaking for c in commits)
+    has_feat = any(c.commit_type == "feat" or "[minor]" in c.subject.lower() for c in commits)
+    if has_breaking:
+        return f"0.{minor + 1}.0" if major == 0 else f"{major + 1}.0.0"
+    if has_feat:
+        return f"{major}.{minor + 1}.0"
+    return f"{major}.{minor}.{patch + 1}"
+
+
+def format_desktop_notes(commits: list[CommitEntry], version: str) -> str:
+    feats, fixes, other = [], [], []
+    for c in commits:
+        prefix = f"**{c.scope}:** " if c.scope else ""
+        line = f"- {prefix}{c.description} (`{c.sha}`)"
+        if c.commit_type == "feat" or c.is_breaking:
+            feats.append(line)
+        elif c.commit_type in ("fix", "perf", "revert"):
+            fixes.append(line)
+        else:
+            other.append(line)
+
+    out = [
+        f"## NinjaNVR Desktop Console `v{version}` (Windows x64)",
+        "",
+        "- **Installer (NSIS):** `NinjaNVR-Console-" + version + "-windows-x64-setup.exe`",
+        "- **Portable Executable:** `NinjaNVR-Console-" + version + "-windows-x64-portable.exe`",
+        "- **Checksums:** `NinjaNVR-Console-" + version + "-windows-x64-SHA256SUMS.txt`",
+        "",
+    ]
+    if feats:
+        out.extend(["### Features", *feats, ""])
+    if fixes:
+        out.extend(["### Fixes & Improvements", *fixes, ""])
+    if other and not (feats or fixes):
+        out.extend(["### Maintenance", *other, ""])
+    return "\n".join(out).strip()
+
+
+def update_desktop_manifests(next_version: str) -> list[str]:
+    changed: list[str] = []
+
+    cargo_p = Path("crates/ninjanvr-desktop/Cargo.toml")
+    cargo_txt = cargo_p.read_text(encoding="utf-8")
+    cargo_new = re.sub(
+        r'(?m)^version\s*=\s*"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?"',
+        f'version = "{next_version}"',
+        cargo_txt,
+        count=1,
+    )
+    if cargo_new != cargo_txt:
+        cargo_p.write_text(cargo_new, encoding="utf-8")
+        changed.append(str(cargo_p))
+
+    tauri_p = Path("crates/ninjanvr-desktop/tauri.conf.json")
+    tauri_data = json.loads(tauri_p.read_text(encoding="utf-8"))
+    if tauri_data.get("version") != next_version:
+        tauri_data["version"] = next_version
+        tauri_p.write_text(json.dumps(tauri_data, indent=2) + "\n", encoding="utf-8")
+        changed.append(str(tauri_p))
+
+    lock_p = Path("Cargo.lock")
+    if lock_p.exists():
+        lock_txt = lock_p.read_text(encoding="utf-8")
+        lock_new = re.sub(
+            r'(name = "ninjanvr-desktop"\nversion = )"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?"',
+            rf'\g<1>"{next_version}"',
+            lock_txt,
+        )
+        if lock_new != lock_txt:
+            lock_p.write_text(lock_new, encoding="utf-8")
+            changed.append("Cargo.lock")
+
+    return changed
+
+
+def prune_desktop_rc_tags(next_tag: str, is_prerelease: bool) -> None:
+    if not is_prerelease:
+        out = run(
+            ["git", "tag", "-l", "desktop-v*-rc.*", "--merged", "HEAD", "--sort=creatordate"],
+            check=False,
+        )
+        to_prune = [t.strip() for t in out.splitlines() if t.strip() and RC_TAG_RE.match(t.strip())]
+    else:
+        out = run(["git", "tag", "-l", "desktop-v*-rc.*", "--sort=creatordate"], check=False)
+        rcs = [t.strip() for t in out.splitlines() if t.strip() and RC_TAG_RE.match(t.strip())]
+        if next_tag not in rcs:
+            rcs.append(next_tag)
+        to_prune = [t for t in rcs[:-MAX_DESKTOP_RCS_TO_KEEP] if t != next_tag]
+
+    for old_rc in to_prune:
+        print(f"Pruning superseded desktop RC release: {old_rc}")
+        subprocess.run(["gh", "release", "delete", old_rc, "--cleanup-tag", "--yes"], check=False)
+        subprocess.run(["git", "tag", "-d", old_rc], check=False)
+
+
+def main() -> int:
+    os.environ["NINJANVR_RELEASE_BOT"] = "1"
+    head_subject = run(["git", "log", "-1", "--pretty=%s"])
+    force = os.environ.get("FORCE_DESKTOP_RELEASE") == "1"
+    if not force and (
+        head_subject.startswith(("chore(release):", "chore(desktop-release):"))
+        or "[skip release]" in head_subject
+    ):
+        print(f"Skipping desktop release on release commit: {head_subject}")
+        write_output("release_created", "false")
+        return 0
+
+    branch = os.environ.get("GITHUB_REF_NAME") or run(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    requested_channel = os.environ.get("DESKTOP_RELEASE_CHANNEL", "auto").strip().lower()
+    if requested_channel == "stable":
+        is_prerelease = False
+    elif requested_channel == "prerelease":
+        is_prerelease = True
+    else:
+        is_prerelease = branch != "main"
+
+    tags = get_desktop_tags()
+    last_stable_tag, maj, min_, pat = get_latest_stable_desktop_tag(tags)
+    commits_since_stable = collect_desktop_commits(
+        f"{last_stable_tag}..HEAD" if last_stable_tag else None
+    )
+
+    if last_stable_tag and not commits_since_stable and not force:
+        print(f"No new desktop commits since {last_stable_tag}.")
+        write_output("release_created", "false")
+        return 0
+
+    if last_stable_tag is None:
+        target_stable_version = f"{maj}.{min_}.{pat}"
+    elif commits_since_stable:
+        target_stable_version = compute_next_stable_version(maj, min_, pat, commits_since_stable)
+    else:
+        target_stable_version = f"{maj}.{min_}.{pat + 1}"
+
+    run(["git", "config", "user.name", "github-actions[bot]"])
+    run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+
+    if is_prerelease:
+        last_any_desktop_tag = run(
+            ["git", "describe", "--tags", "--match", "desktop-v*", "--abbrev=0"],
+            check=False,
+        )
+        if last_any_desktop_tag and not force:
+            inc = collect_desktop_commits(f"{last_any_desktop_tag}..HEAD")
+            if not inc:
+                print(f"No new desktop commits on {branch} since {last_any_desktop_tag}.")
+                write_output("release_created", "false")
+                return 0
+        rc_re = re.compile(rf"^desktop-v{re.escape(target_stable_version)}-rc\.(\d+)$")
+        rc_nums = [int(m.group(1)) for t in tags if (m := rc_re.match(t))]
+        next_rc = (max(rc_nums) if rc_nums else 0) + 1
+        next_version = f"{target_stable_version}-rc.{next_rc}"
+        next_tag = f"desktop-v{next_version}"
+        run(["git", "tag", "-a", next_tag, "-m", f"chore(desktop-release): {next_tag}"])
+        run(["git", "push", "origin", next_tag])
+    else:
+        run(["git", "fetch", "origin", branch, "--tags"])
+        run(["git", "checkout", "-B", branch, f"origin/{branch}"])
+        next_version = target_stable_version
+        next_tag = f"desktop-v{next_version}"
+        modified = update_desktop_manifests(next_version)
+        if modified:
+            run(["git", "add", *modified])
+            run(["git", "commit", "-m", f"chore(desktop-release): {next_tag} [skip ci]"])
+            run(["git", "push", "origin", f"HEAD:{branch}"])
+            if branch == "main":
+                subprocess.run(["git", "fetch", "origin", "dev"], check=False)
+                subprocess.run(["git", "push", "origin", "HEAD:refs/heads/dev"], check=False)
+        run(["git", "tag", "-a", next_tag, "-m", f"chore(desktop-release): {next_tag}"])
+        run(["git", "push", "origin", next_tag])
+
+    notes_path = Path("/tmp/ninjanvr-desktop-release-notes.md")
+    notes_path.write_text(format_desktop_notes(commits_since_stable, next_version), encoding="utf-8")
+    title = f"NinjaNVR Desktop Console v{next_version}"
+    gh_cmd = [
+        "gh",
+        "release",
+        "create",
+        next_tag,
+        "--title",
+        title,
+        "--notes-file",
+        str(notes_path),
+    ]
+    if is_prerelease:
+        gh_cmd.append("--prerelease")
+    else:
+        gh_cmd.append("--latest=false")
+    run(gh_cmd)
+
+    prune_desktop_rc_tags(next_tag, is_prerelease)
+
+    write_output("release_created", "true")
+    write_output("tag_name", next_tag)
+    write_output("version", next_version)
+    write_output("prerelease", "true" if is_prerelease else "false")
+    print(f"Successfully cut desktop release {next_tag} (prerelease={is_prerelease})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
