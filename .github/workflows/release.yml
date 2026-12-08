@@ -317,7 +317,7 @@ jobs:
           PY
 
   publish-windows-desktop:
-    name: Build & Attach Windows Tauri Desktop Binaries
+    name: Cross-Compile & Attach Windows Tauri Desktop Binaries
     needs: [cut-release]
     if: >-
       always() &&
@@ -325,14 +325,13 @@ jobs:
         needs.cut-release.outputs.release_created == 'true' ||
         (github.event_name == 'workflow_dispatch' && inputs.publish_tag != '')
       )
-    runs-on: windows-latest
-    timeout-minutes: 35
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
     permissions:
       contents: write
     steps:
       - name: Resolve target release tag and version
         id: resolve
-        shell: bash
         env:
           CUT_TAG: ${{ needs.cut-release.outputs.tag_name }}
           INPUT_PUBLISH_TAG: ${{ inputs.publish_tag }}
@@ -358,19 +357,63 @@ jobs:
           bun-version: "1.4.4"
 
       - name: Install web dependencies
-        shell: bash
         run: bun install --cwd web --frozen-lockfile
 
-      - name: Install Rust toolchain (MSVC x64)
+      - name: Install Linux -> Windows cross-compile toolchain (Clang/LLD/NSIS + cargo-xwin)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            llvm \
+            nsis
+
+          if ! command -v clang-cl >/dev/null 2>&1; then
+            sudo ln -sf "$(command -v clang)" /usr/local/bin/clang-cl
+          fi
+          for tool in lld-link llvm-lib llvm-rc llvm-readobj; do
+            if ! command -v "${tool}" >/dev/null 2>&1; then
+              ver_bin="$(compgen -c "${tool}-" | sort -V | tail -n 1 || true)"
+              if [ -n "${ver_bin}" ]; then
+                sudo ln -sf "$(command -v "${ver_bin}")" "/usr/local/bin/${tool}"
+              fi
+            fi
+          done
+
+          CARGO_XWIN_VER="v0.23.1"
+          CARGO_XWIN_SHA256="c492c6dfb7e5ac0eee586b796e0fc950ba13077e7f0bbb046f445d71790d5360"
+          ARCHIVE="/tmp/cargo-xwin-${CARGO_XWIN_VER}.tar.gz"
+          curl -fsSL --retry 3 -o "${ARCHIVE}" \
+            "https://github.com/rust-cross/cargo-xwin/releases/download/${CARGO_XWIN_VER}/cargo-xwin-${CARGO_XWIN_VER}.x86_64-unknown-linux-musl.tar.gz"
+          echo "${CARGO_XWIN_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          sudo tar -zxf "${ARCHIVE}" -C /usr/local/bin cargo-xwin
+          sudo chmod 0755 /usr/local/bin/cargo-xwin
+          rm -f "${ARCHIVE}"
+
+          for req in cargo-xwin makensis clang clang-cl lld-link llvm-lib llvm-rc; do
+            command -v "${req}"
+          done
+          cargo-xwin --version
+          makensis -VERSION
+
+      - name: Install Rust toolchain (MSVC x64 target)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Cache Windows SDK (cargo-xwin) and Tauri NSIS plugins
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cache/cargo-xwin
+            ~/.cache/tauri
+          key: windows-xwin-nsis-v1-cargo-xwin-0.23.1
+
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Build Windows Portable .exe and NSIS Setup .exe
-        shell: bash
+      - name: Cross-compile Windows Portable .exe and NSIS Setup .exe
         env:
           RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
         run: |
@@ -383,12 +426,14 @@ jobs:
           bun run --cwd web build
 
           bun ./web/node_modules/@tauri-apps/cli/tauri.js build \
+            --runner cargo-xwin \
             --target x86_64-pc-windows-msvc \
             --config "{\"version\":\"${RELEASE_VERSION}\",\"build\":{\"beforeBuildCommand\":\"\"}}" \
             --no-bundle
           cp -f target/x86_64-pc-windows-msvc/release/ninjanvr-console.exe "release/${PORTABLE}"
 
           bun ./web/node_modules/@tauri-apps/cli/tauri.js build \
+            --runner cargo-xwin \
             --target x86_64-pc-windows-msvc \
             --config "{\"version\":\"${RELEASE_VERSION}\",\"build\":{\"beforeBuildCommand\":\"\"}}" \
             --bundles nsis
@@ -401,7 +446,6 @@ jobs:
           cat "release/${SUMS}"
 
       - name: Attach Windows artifacts to GitHub Release
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
