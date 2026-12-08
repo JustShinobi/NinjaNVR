@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{any, delete, get, post};
 use axum_extra::extract::cookie::{Cookie as AxumCookie, CookieJar, SameSite};
@@ -25,6 +27,12 @@ use crate::power::set_display_awake_inhibitor;
 use crate::proxy::{proxy_http_handler, proxy_ws_handler};
 use crate::tls_tofu::{
     build_native_root_store, build_tls_client_config, inspect_untrusted_peer_leaf_if_cert_rejected,
+};
+use crate::updater::{
+    BACKGROUND_UPDATE_CHECK_INTERVAL, DesktopUpdatePhase, DesktopUpdateSnapshot,
+    DesktopUpdaterError, ResolvedReleaseCandidate, UpdateRelaunchPlan, UpdaterEndpointConfig,
+    check_github_releases, detect_install_mode, download_and_stage_update,
+    effective_include_prereleases, now_epoch_ms,
 };
 use crate::vault::SecretVault;
 
@@ -97,6 +105,7 @@ pub enum DesktopWindowAction {
     SetAlwaysOnTop { enabled: bool },
     SetPreventDisplaySleep { enabled: bool },
     SetMinimizeToTray { enabled: bool },
+    SetUpdateIncludePrereleases { enabled: bool },
     SpawnWallWindow,
 }
 
@@ -109,6 +118,7 @@ pub trait DesktopShellHooks: Send + Sync {
         attempt_id: u64,
     ) -> anyhow::Result<()>;
     fn cancel_sso_popup(&self);
+    fn relaunch_for_update(&self, plan: UpdateRelaunchPlan) -> anyhow::Result<()>;
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +144,8 @@ pub struct DesktopStatusPayload {
     pub fullscreen: bool,
     pub sso_in_progress: bool,
     pub sso_completed_seq: u64,
+    pub open_modal_seq: u64,
+    pub update: DesktopUpdateSnapshot,
 }
 
 pub(crate) struct ActiveHttpPool {
@@ -151,7 +163,13 @@ pub(crate) struct GatewayInner {
     pub sso_in_progress: bool,
     pub sso_attempt_id: u64,
     pub sso_completed_seq: u64,
+    pub open_modal_seq: u64,
     pub version: String,
+    pub update_channel_seq: u64,
+    pub update_phase: DesktopUpdatePhase,
+    pub update_candidate: Option<ResolvedReleaseCandidate>,
+    pub update_last_checked_epoch_ms: Option<u64>,
+    pub update_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -168,6 +186,29 @@ pub struct GatewayState {
     pub(crate) shell_hooks: Arc<RwLock<Option<Arc<dyn DesktopShellHooks>>>>,
     pub(crate) inner: Arc<RwLock<GatewayInner>>,
     pub(crate) epoch_tx: watch::Sender<u64>,
+    pub(crate) status_tx: watch::Sender<u64>,
+    pub(crate) updater_endpoint: Arc<UpdaterEndpointConfig>,
+    pub(crate) active_staging_phase: Arc<AtomicU8>,
+    pub(crate) update_downloaded_bytes: Arc<AtomicU64>,
+    pub(crate) update_total_bytes: Arc<AtomicU64>,
+}
+
+const fn encode_staging_phase(phase: DesktopUpdatePhase) -> u8 {
+    match phase {
+        DesktopUpdatePhase::Downloading => 1,
+        DesktopUpdatePhase::Verifying => 2,
+        DesktopUpdatePhase::Installing => 3,
+        _ => 0,
+    }
+}
+
+const fn decode_staging_phase(code: u8) -> Option<DesktopUpdatePhase> {
+    match code {
+        1 => Some(DesktopUpdatePhase::Downloading),
+        2 => Some(DesktopUpdatePhase::Verifying),
+        3 => Some(DesktopUpdatePhase::Installing),
+        _ => None,
+    }
 }
 
 fn random_hex_256() -> String {
@@ -199,6 +240,7 @@ impl GatewayState {
         let minimize_flag = Arc::new(AtomicBool::new(config.minimize_to_tray));
         let always_on_top_flag = Arc::new(AtomicBool::new(config.always_on_top));
         let (epoch_tx, _) = watch::channel(1u64);
+        let (status_tx, _) = watch::channel(1u64);
         Ok(Self {
             config_path,
             vault_path,
@@ -218,15 +260,36 @@ impl GatewayState {
                 sso_in_progress: false,
                 sso_attempt_id: 0,
                 sso_completed_seq: 0,
+                open_modal_seq: 0,
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                update_channel_seq: 0,
+                update_phase: DesktopUpdatePhase::Idle,
+                update_candidate: None,
+                update_last_checked_epoch_ms: None,
+                update_error: None,
             })),
             epoch_tx,
+            status_tx,
+            updater_endpoint: Arc::new(UpdaterEndpointConfig::production()),
+            active_staging_phase: Arc::new(AtomicU8::new(0)),
+            update_downloaded_bytes: Arc::new(AtomicU64::new(0)),
+            update_total_bytes: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn with_updater_endpoint(mut self, endpoint: UpdaterEndpointConfig) -> Self {
+        self.updater_endpoint = Arc::new(endpoint);
+        self
+    }
+
+    pub(crate) fn notify_status_changed(&self) {
+        self.status_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     pub async fn set_app_version(&self, version: String) {
         if !version.trim().is_empty() {
             self.inner.write().await.version = version;
+            self.notify_status_changed();
         }
     }
 
@@ -348,6 +411,8 @@ impl GatewayState {
         guard.sso_in_progress = false;
         guard.sso_completed_seq = guard.sso_completed_seq.wrapping_add(1);
         guard.vault.save_atomic(&self.vault_path)?;
+        drop(guard);
+        self.notify_status_changed();
         Ok(true)
     }
 
@@ -355,11 +420,143 @@ impl GatewayState {
         let mut guard = self.inner.write().await;
         if guard.sso_attempt_id == attempt_id {
             guard.sso_in_progress = false;
+            drop(guard);
+            self.notify_status_changed();
         }
     }
 
     pub async fn set_fullscreen_state(&self, fullscreen: bool) {
         self.inner.write().await.fullscreen = fullscreen;
+        self.notify_status_changed();
+    }
+
+    pub async fn request_open_desktop_modal_and_check_updates(&self) {
+        {
+            let mut guard = self.inner.write().await;
+            guard.open_modal_seq = guard.open_modal_seq.wrapping_add(1);
+        }
+        self.notify_status_changed();
+        let _ = self.trigger_update_check(None).await;
+    }
+
+    pub fn spawn_background_update_checker(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let _ = state.trigger_update_check(None).await;
+            let mut interval = tokio::time::interval(BACKGROUND_UPDATE_CHECK_INTERVAL);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let idle_enough = {
+                    let guard = state.inner.read().await;
+                    matches!(
+                        guard.update_phase,
+                        DesktopUpdatePhase::Idle
+                            | DesktopUpdatePhase::UpToDate
+                            | DesktopUpdatePhase::Available
+                            | DesktopUpdatePhase::Error
+                    )
+                };
+                if idle_enough {
+                    let _ = state.trigger_update_check(None).await;
+                }
+            }
+        });
+    }
+
+    pub async fn trigger_update_check(
+        &self,
+        include_prereleases_override: Option<bool>,
+    ) -> Result<DesktopStatusPayload, DesktopUpdaterError> {
+        let (mut current_version, mut include_prereleases, install_mode, mut observed_seq) = {
+            let mut guard = self.inner.write().await;
+            if self.active_staging_phase.load(Ordering::Acquire) != 0
+                || matches!(
+                    guard.update_phase,
+                    DesktopUpdatePhase::Checking
+                        | DesktopUpdatePhase::Downloading
+                        | DesktopUpdatePhase::Verifying
+                        | DesktopUpdatePhase::Installing
+                        | DesktopUpdatePhase::Restarting
+                )
+            {
+                return Err(DesktopUpdaterError::Busy);
+            }
+            if let Some(explicit) = include_prereleases_override {
+                guard.config.update_include_prereleases = Some(explicit);
+                guard.update_channel_seq = guard.update_channel_seq.wrapping_add(1);
+                let _ = guard.config.save_atomic(&self.config_path);
+            }
+            let effective_pre = effective_include_prereleases(
+                &guard.version,
+                guard.config.update_include_prereleases,
+            );
+            let mode = detect_install_mode(&self.updater_endpoint.executable_path);
+            self.update_downloaded_bytes.store(0, Ordering::Release);
+            self.update_total_bytes.store(0, Ordering::Release);
+            guard.update_phase = DesktopUpdatePhase::Checking;
+            guard.update_error = None;
+            (
+                guard.version.clone(),
+                effective_pre,
+                mode,
+                guard.update_channel_seq,
+            )
+        };
+        self.notify_status_changed();
+
+        for _ in 0..3 {
+            let check_res = check_github_releases(
+                self.roots.clone(),
+                &self.updater_endpoint,
+                &current_version,
+                include_prereleases,
+                install_mode,
+            )
+            .await;
+
+            let mut guard = self.inner.write().await;
+            if guard.update_channel_seq != observed_seq {
+                observed_seq = guard.update_channel_seq;
+                current_version = guard.version.clone();
+                include_prereleases = effective_include_prereleases(
+                    &guard.version,
+                    guard.config.update_include_prereleases,
+                );
+                continue;
+            }
+
+            guard.update_last_checked_epoch_ms = Some(now_epoch_ms());
+            match check_res {
+                Ok(Some(candidate)) => {
+                    guard.update_candidate = Some(candidate);
+                    guard.update_phase = DesktopUpdatePhase::Available;
+                    guard.update_error = None;
+                }
+                Ok(None) => {
+                    guard.update_candidate = None;
+                    guard.update_phase = DesktopUpdatePhase::UpToDate;
+                    guard.update_error = None;
+                }
+                Err(err) => {
+                    guard.update_phase = DesktopUpdatePhase::Error;
+                    guard.update_error = Some(err.to_string());
+                }
+            }
+            let snapshot = self.status_snapshot(&guard);
+            drop(guard);
+            self.notify_status_changed();
+            return Ok(snapshot);
+        }
+
+        let mut guard = self.inner.write().await;
+        guard.update_candidate = None;
+        guard.update_phase = DesktopUpdatePhase::Idle;
+        let snapshot = self.status_snapshot(&guard);
+        drop(guard);
+        self.notify_status_changed();
+        Ok(snapshot)
     }
 
     pub(crate) fn status_snapshot(&self, inner: &GatewayInner) -> DesktopStatusPayload {
@@ -381,6 +578,24 @@ impl GatewayState {
             .active_profile_id
             .as_ref()
             .and_then(|id| profiles.iter().find(|p| &p.id == id).cloned());
+        let install_mode = detect_install_mode(&self.updater_endpoint.executable_path);
+        let include_prereleases =
+            effective_include_prereleases(&inner.version, inner.config.update_include_prereleases);
+        let total_raw = self.update_total_bytes.load(Ordering::Acquire);
+        let effective_phase =
+            decode_staging_phase(self.active_staging_phase.load(Ordering::Acquire))
+                .unwrap_or(inner.update_phase);
+        let update = DesktopUpdateSnapshot {
+            install_mode,
+            current_version: inner.version.clone(),
+            include_prereleases,
+            phase: effective_phase,
+            available: inner.update_candidate.as_ref().map(|c| c.view.clone()),
+            downloaded_bytes: self.update_downloaded_bytes.load(Ordering::Acquire),
+            total_bytes: (total_raw > 0).then_some(total_raw),
+            last_checked_epoch_ms: inner.update_last_checked_epoch_ms,
+            error: inner.update_error.clone(),
+        };
         DesktopStatusPayload {
             desktop: true,
             version: inner.version.clone(),
@@ -393,6 +608,8 @@ impl GatewayState {
             fullscreen: inner.fullscreen,
             sso_in_progress: inner.sso_in_progress,
             sso_completed_seq: inner.sso_completed_seq,
+            open_modal_seq: inner.open_modal_seq,
+            update,
         }
     }
 }
@@ -419,6 +636,7 @@ pub fn build_gateway_router(state: GatewayState) -> Router {
     Router::new()
         .route("/__desktop/bootstrap", get(handle_bootstrap))
         .route("/__desktop/status", get(handle_desktop_status))
+        .route("/__desktop/events", get(handle_desktop_events))
         .route("/__desktop/probe", post(handle_desktop_probe))
         .route("/__desktop/profiles", post(handle_save_profile))
         .route(
@@ -428,6 +646,8 @@ pub fn build_gateway_router(state: GatewayState) -> Router {
         .route("/__desktop/profiles/{id}", delete(handle_delete_profile))
         .route("/__desktop/window", post(handle_window_action))
         .route("/__desktop/auth/sso-start", post(handle_sso_start))
+        .route("/__desktop/update/check", post(handle_update_check))
+        .route("/__desktop/update/install", post(handle_update_install))
         .route("/ws", get(proxy_ws_handler))
         .route("/live/mse/api/ws", get(proxy_ws_handler))
         .route("/live/webrtc/api/ws", get(proxy_ws_handler))
@@ -883,6 +1103,7 @@ async fn handle_save_profile(
     }
     let snapshot = state.status_snapshot(&guard);
     drop(guard);
+    state.notify_status_changed();
     if active_touched && let Some(h) = hooks_opt {
         let _ = tokio::task::spawn_blocking(move || h.cancel_sso_popup()).await;
     }
@@ -920,6 +1141,7 @@ async fn handle_activate_profile(
     let _ = guard.config.save_atomic(&state.config_path);
     let snapshot = state.status_snapshot(&guard);
     drop(guard);
+    state.notify_status_changed();
     if let Some(h) = hooks_opt {
         let _ = tokio::task::spawn_blocking(move || h.cancel_sso_popup()).await;
     }
@@ -954,6 +1176,7 @@ async fn handle_delete_profile(
     let _ = guard.vault.save_atomic(&state.vault_path);
     let snapshot = state.status_snapshot(&guard);
     drop(guard);
+    state.notify_status_changed();
     if was_active && let Some(h) = hooks_opt {
         let _ = tokio::task::spawn_blocking(move || h.cancel_sso_popup()).await;
     }
@@ -988,6 +1211,7 @@ async fn handle_window_action(
         }
     }
 
+    let mut recheck_channel = false;
     let mut guard = state.inner.write().await;
     match action {
         DesktopWindowAction::ToggleFullscreen => {
@@ -1010,9 +1234,35 @@ async fn handle_window_action(
                 .store(enabled, Ordering::Release);
             let _ = guard.config.save_atomic(&state.config_path);
         }
+        DesktopWindowAction::SetUpdateIncludePrereleases { enabled } => {
+            guard.config.update_include_prereleases = Some(enabled);
+            guard.update_channel_seq = guard.update_channel_seq.wrapping_add(1);
+            if !enabled
+                && guard
+                    .update_candidate
+                    .as_ref()
+                    .is_some_and(|c| c.view.prerelease)
+            {
+                guard.update_candidate = None;
+                if guard.update_phase == DesktopUpdatePhase::Available {
+                    guard.update_phase = DesktopUpdatePhase::Idle;
+                }
+            }
+            let _ = guard.config.save_atomic(&state.config_path);
+            recheck_channel = true;
+        }
         DesktopWindowAction::SpawnWallWindow => {}
     }
-    axum::Json(state.status_snapshot(&guard)).into_response()
+    let snapshot = state.status_snapshot(&guard);
+    drop(guard);
+    state.notify_status_changed();
+    if recheck_channel {
+        let bg = state.clone();
+        tokio::spawn(async move {
+            let _ = bg.trigger_update_check(None).await;
+        });
+    }
+    axum::Json(snapshot).into_response()
 }
 
 async fn trigger_sso_popup_inner(state: &GatewayState) -> Result<(), (StatusCode, String)> {
@@ -1049,10 +1299,223 @@ async fn trigger_sso_popup_inner(state: &GatewayState) -> Result<(), (StatusCode
 }
 
 async fn handle_sso_start(State(state): State<GatewayState>) -> Response {
+    state.notify_status_changed();
     match trigger_sso_popup_inner(&state).await {
-        Ok(()) => axum::Json(json!({ "started": true })).into_response(),
+        Ok(()) => {
+            state.notify_status_changed();
+            axum::Json(json!({ "started": true })).into_response()
+        }
         Err((code, msg)) => (code, axum::Json(json!({ "message": msg }))).into_response(),
     }
+}
+
+async fn handle_desktop_events(
+    State(state): State<GatewayState>,
+) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+    let rx = state.status_tx.subscribe();
+    let stream =
+        futures_util::stream::unfold((state, rx, true), |(st, mut rx, first)| async move {
+            if !first && rx.changed().await.is_err() {
+                return None;
+            }
+            let payload = {
+                let guard = st.inner.read().await;
+                st.status_snapshot(&guard)
+            };
+            let json_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+            let evt = SseEvent::default().event("status").data(json_str);
+            Some((Ok(evt), (st, rx, false)))
+        });
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(20))
+            .text("keep-alive"),
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpdateCheckBody {
+    #[serde(default)]
+    include_prereleases: Option<bool>,
+}
+
+async fn handle_update_check(
+    State(state): State<GatewayState>,
+    body: Option<axum::Json<UpdateCheckBody>>,
+) -> Response {
+    let include_override = body.and_then(|b| b.0.include_prereleases);
+    match state.trigger_update_check(include_override).await {
+        Ok(snapshot) => axum::Json(snapshot).into_response(),
+        Err(DesktopUpdaterError::Busy) => (
+            StatusCode::CONFLICT,
+            axum::Json(json!({ "message": DesktopUpdaterError::Busy.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(json!({ "message": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_update_install(State(state): State<GatewayState>) -> Response {
+    let needs_initial_check = {
+        let guard = state.inner.read().await;
+        if matches!(
+            guard.update_phase,
+            DesktopUpdatePhase::Checking
+                | DesktopUpdatePhase::Downloading
+                | DesktopUpdatePhase::Verifying
+                | DesktopUpdatePhase::Installing
+                | DesktopUpdatePhase::Restarting
+        ) {
+            return (
+                StatusCode::CONFLICT,
+                axum::Json(json!({ "message": DesktopUpdaterError::Busy.to_string() })),
+            )
+                .into_response();
+        }
+        guard.update_candidate.is_none()
+    };
+
+    if needs_initial_check && let Err(err) = state.trigger_update_check(None).await {
+        let code = match err {
+            DesktopUpdaterError::Busy => StatusCode::CONFLICT,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        return (code, axum::Json(json!({ "message": err.to_string() }))).into_response();
+    }
+
+    let (candidate, current_version, install_mode) = {
+        let mut guard = state.inner.write().await;
+        if matches!(
+            guard.update_phase,
+            DesktopUpdatePhase::Checking
+                | DesktopUpdatePhase::Downloading
+                | DesktopUpdatePhase::Verifying
+                | DesktopUpdatePhase::Installing
+                | DesktopUpdatePhase::Restarting
+        ) {
+            return (
+                StatusCode::CONFLICT,
+                axum::Json(json!({ "message": DesktopUpdaterError::Busy.to_string() })),
+            )
+                .into_response();
+        }
+        let Some(cand) = guard.update_candidate.clone() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(
+                    json!({ "message": DesktopUpdaterError::NoUpdateAvailable.to_string() }),
+                ),
+            )
+                .into_response();
+        };
+        state.update_downloaded_bytes.store(0, Ordering::Release);
+        state
+            .update_total_bytes
+            .store(cand.view.asset_size_bytes, Ordering::Release);
+        state.active_staging_phase.store(
+            encode_staging_phase(DesktopUpdatePhase::Downloading),
+            Ordering::Release,
+        );
+        guard.update_phase = DesktopUpdatePhase::Downloading;
+        guard.update_error = None;
+        let mode = detect_install_mode(&state.updater_endpoint.executable_path);
+        (cand, guard.version.clone(), mode)
+    };
+    state.notify_status_changed();
+
+    let state_for_progress = state.clone();
+    let stage_res = download_and_stage_update(
+        state.roots.clone(),
+        &state.updater_endpoint,
+        &current_version,
+        install_mode,
+        &candidate,
+        move |phase, downloaded, total| {
+            state_for_progress
+                .update_downloaded_bytes
+                .store(downloaded, Ordering::Release);
+            state_for_progress
+                .update_total_bytes
+                .store(total.unwrap_or(0), Ordering::Release);
+            state_for_progress
+                .active_staging_phase
+                .store(encode_staging_phase(phase), Ordering::Release);
+            state_for_progress.notify_status_changed();
+        },
+    )
+    .await;
+
+    let relaunch_plan = match stage_res {
+        Ok(plan) => plan,
+        Err(err) => {
+            let status_code = match &err {
+                DesktopUpdaterError::Network(_) => StatusCode::BAD_GATEWAY,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            let msg = err.to_string();
+            let mut guard = state.inner.write().await;
+            state.active_staging_phase.store(0, Ordering::Release);
+            guard.update_phase = DesktopUpdatePhase::Error;
+            guard.update_error = Some(msg.clone());
+            drop(guard);
+            state.notify_status_changed();
+            return (status_code, axum::Json(json!({ "message": msg }))).into_response();
+        }
+    };
+
+    let Some(hooks) = state.shell_hooks.read().await.clone() else {
+        let msg = "Desktop shell window manager not attached".to_string();
+        let mut guard = state.inner.write().await;
+        state.active_staging_phase.store(0, Ordering::Release);
+        guard.update_phase = DesktopUpdatePhase::Error;
+        guard.update_error = Some(msg.clone());
+        drop(guard);
+        state.notify_status_changed();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({ "message": msg })),
+        )
+            .into_response();
+    };
+
+    let snapshot = {
+        let mut guard = state.inner.write().await;
+        state.active_staging_phase.store(0, Ordering::Release);
+        guard.update_phase = DesktopUpdatePhase::Restarting;
+        guard.update_error = None;
+        state.status_snapshot(&guard)
+    };
+    state.notify_status_changed();
+
+    let state_relaunch = state;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let res =
+            tokio::task::spawn_blocking(move || hooks.relaunch_for_update(relaunch_plan)).await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let mut g = state_relaunch.inner.write().await;
+                g.update_phase = DesktopUpdatePhase::Error;
+                g.update_error = Some(format!("Failed to relaunch updated application: {err}"));
+                drop(g);
+                state_relaunch.notify_status_changed();
+            }
+            Err(err) => {
+                let mut g = state_relaunch.inner.write().await;
+                g.update_phase = DesktopUpdatePhase::Error;
+                g.update_error = Some(format!("Relaunch task failed: {err}"));
+                drop(g);
+                state_relaunch.notify_status_changed();
+            }
+        }
+    });
+
+    axum::Json(snapshot).into_response()
 }
 
 async fn serve_embedded_spa(State(state): State<GatewayState>, req: Request<Body>) -> Response {
@@ -1088,4 +1551,391 @@ fn build_asset_response(asset: EmbeddedAsset) -> Response {
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     (StatusCode::OK, headers, asset.bytes).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    struct MockUpdateShellHooks {
+        captured_plan: Arc<Mutex<Option<UpdateRelaunchPlan>>>,
+    }
+
+    impl DesktopShellHooks for MockUpdateShellHooks {
+        fn apply_window_action(
+            &self,
+            _action: &DesktopWindowAction,
+        ) -> anyhow::Result<Option<bool>> {
+            Ok(None)
+        }
+
+        fn start_sso_popup(
+            &self,
+            _profile_id: String,
+            _server_url: String,
+            _attempt_id: u64,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn cancel_sso_popup(&self) {}
+
+        fn relaunch_for_update(&self, plan: UpdateRelaunchPlan) -> anyhow::Result<()> {
+            *self.captured_plan.lock().unwrap() = Some(plan);
+            Ok(())
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        let mut s = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    async fn spawn_mock_github_server(
+        portable_bytes: Vec<u8>,
+        setup_bytes: Vec<u8>,
+        tamper_checksum: bool,
+    ) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let portable_hash = if tamper_checksum {
+            "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+        } else {
+            sha256_hex(&portable_bytes)
+        };
+        let setup_hash = sha256_hex(&setup_bytes);
+        let sums_body = format!(
+            "{portable_hash}  NinjaNVR-Console-2.3.0-rc.24-windows-x64-portable.exe\n\
+             {setup_hash}  NinjaNVR-Console-2.3.0-rc.24-windows-x64-setup.exe\n"
+        );
+        let portable_len = portable_bytes.len() as u64;
+        let setup_len = setup_bytes.len() as u64;
+        let sums_len = sums_body.len() as u64;
+
+        let app = Router::new()
+            .route(
+                "/releases",
+                get(move || {
+                    let b = base.clone();
+                    async move {
+                        axum::Json(json!([{
+                            "tag_name": "v2.3.0-rc.24",
+                            "draft": false,
+                            "prerelease": true,
+                            "published_at": "2026-12-08T21:00:00Z",
+                            "html_url": "https://github.com/JustShinobi/NinjaNVR/releases/tag/v2.3.0-rc.24",
+                            "body": "### Features\n- Self-update pipeline",
+                            "assets": [
+                                {
+                                    "name": "NinjaNVR-Console-2.3.0-rc.24-windows-x64-portable.exe",
+                                    "browser_download_url": format!("{b}/dl/portable.exe"),
+                                    "size": portable_len
+                                },
+                                {
+                                    "name": "NinjaNVR-Console-2.3.0-rc.24-windows-x64-setup.exe",
+                                    "browser_download_url": format!("{b}/dl/setup.exe"),
+                                    "size": setup_len
+                                },
+                                {
+                                    "name": "NinjaNVR-Console-2.3.0-rc.24-windows-x64-SHA256SUMS.txt",
+                                    "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
+                                    "size": sums_len
+                                }
+                            ]
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/dl/portable.exe",
+                get(move || {
+                    let bytes = portable_bytes.clone();
+                    async move { bytes }
+                }),
+            )
+            .route(
+                "/dl/setup.exe",
+                get(move || {
+                    let bytes = setup_bytes.clone();
+                    async move { bytes }
+                }),
+            )
+            .route(
+                "/dl/SHA256SUMS.txt",
+                get(move || {
+                    let body = sums_body.clone();
+                    async move { body }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    async fn setup_test_gateway(
+        tmp_dir: &std::path::Path,
+        gh_addr: SocketAddr,
+        create_uninstaller: bool,
+    ) -> (
+        GatewayState,
+        String,
+        String,
+        Arc<Mutex<Option<UpdateRelaunchPlan>>>,
+    ) {
+        std::fs::create_dir_all(tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("index.html"), b"<html></html>").unwrap();
+        let exe_path = tmp_dir.join("ninjanvr-console.exe");
+        std::fs::write(&exe_path, b"MZ-original-2.3.0-rc.23").unwrap();
+        if create_uninstaller {
+            std::fs::write(tmp_dir.join("uninstall.exe"), b"MZ-uninst").unwrap();
+        }
+
+        let state = GatewayState::new(
+            tmp_dir.join("desktop.json"),
+            tmp_dir.join("vault.bin"),
+            Arc::new(DiskAssetProvider::new(tmp_dir.to_path_buf())),
+        )
+        .unwrap()
+        .with_updater_endpoint(UpdaterEndpointConfig {
+            releases_api_url: format!("http://{gh_addr}/releases"),
+            executable_path: exe_path,
+            temp_dir: tmp_dir.join("upd-temp"),
+            allow_loopback_http: true,
+            require_pe_mz_header: true,
+        });
+        state.set_app_version("2.3.0-rc.23".to_string()).await;
+
+        let captured = Arc::new(Mutex::new(None));
+        state
+            .set_shell_hooks(Arc::new(MockUpdateShellHooks {
+                captured_plan: captured.clone(),
+            }))
+            .await;
+
+        let gw_addr = start_loopback_gateway(state.clone()).await.unwrap();
+        let gw_base = format!("http://{gw_addr}");
+        let no_redir = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let boot = no_redir
+            .get(state.mint_bootstrap_url())
+            .send()
+            .await
+            .unwrap();
+        let cookie_pair = boot
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        (state, gw_base, cookie_pair, captured)
+    }
+
+    #[tokio::test]
+    async fn portable_self_update_checks_verifies_sha256_swaps_binary_and_relaunches() {
+        let gh_addr = spawn_mock_github_server(
+            b"MZ-updated-portable-2.3.0-rc.24".to_vec(),
+            b"MZ-updated-setup-2.3.0-rc.24".to_vec(),
+            false,
+        )
+        .await;
+        let nonce: u64 = rand::random();
+        let tmp_dir = std::env::temp_dir().join(format!("ninjanvr-gw-upd-ok-{nonce:016x}"));
+        let (_state, gw_base, gate_cookie, captured) =
+            setup_test_gateway(&tmp_dir, gh_addr, false).await;
+
+        let client = reqwest::Client::new();
+        let check_resp = client
+            .post(format!("{gw_base}/__desktop/update/check"))
+            .header(header::COOKIE, &gate_cookie)
+            .header(header::ORIGIN, &gw_base)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(check_resp.status(), StatusCode::OK);
+        let check_json: serde_json::Value = check_resp.json().await.unwrap();
+        assert_eq!(check_json["update"]["phase"], "available");
+        assert_eq!(check_json["update"]["install_mode"], "portable");
+        assert_eq!(check_json["update"]["available"]["version"], "2.3.0-rc.24");
+
+        let install_resp = client
+            .post(format!("{gw_base}/__desktop/update/install"))
+            .header(header::COOKIE, &gate_cookie)
+            .header(header::ORIGIN, &gw_base)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(install_resp.status(), StatusCode::OK);
+        let install_json: serde_json::Value = install_resp.json().await.unwrap();
+        assert_eq!(install_json["update"]["phase"], "restarting");
+        assert_eq!(
+            std::fs::read(tmp_dir.join("ninjanvr-console.exe")).unwrap(),
+            b"MZ-updated-portable-2.3.0-rc.24"
+        );
+        assert_eq!(
+            std::fs::read(tmp_dir.join("ninjanvr-console.exe.old")).unwrap(),
+            b"MZ-original-2.3.0-rc.23"
+        );
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(
+            *captured.lock().unwrap(),
+            Some(UpdateRelaunchPlan::PortableReplaced {
+                executable_path: tmp_dir.join("ninjanvr-console.exe")
+            })
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn tampered_binary_is_rejected_and_preserves_existing_executable() {
+        let gh_addr =
+            spawn_mock_github_server(b"MZ-tampered-payload".to_vec(), b"MZ-setup".to_vec(), true)
+                .await;
+        let nonce: u64 = rand::random();
+        let tmp_dir = std::env::temp_dir().join(format!("ninjanvr-gw-upd-bad-{nonce:016x}"));
+        let (_state, gw_base, gate_cookie, captured) =
+            setup_test_gateway(&tmp_dir, gh_addr, false).await;
+
+        let client = reqwest::Client::new();
+        let install_resp = client
+            .post(format!("{gw_base}/__desktop/update/install"))
+            .header(header::COOKIE, &gate_cookie)
+            .header(header::ORIGIN, &gw_base)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(install_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            std::fs::read(tmp_dir.join("ninjanvr-console.exe")).unwrap(),
+            b"MZ-original-2.3.0-rc.23"
+        );
+        assert!(captured.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn nsis_install_mode_stages_verified_setup_and_requests_silent_upgrade() {
+        let gh_addr = spawn_mock_github_server(
+            b"MZ-portable".to_vec(),
+            b"MZ-verified-nsis-setup-2.3.0-rc.24".to_vec(),
+            false,
+        )
+        .await;
+        let nonce: u64 = rand::random();
+        let tmp_dir = std::env::temp_dir().join(format!("ninjanvr-gw-upd-nsis-{nonce:016x}"));
+        let (_state, gw_base, gate_cookie, captured) =
+            setup_test_gateway(&tmp_dir, gh_addr, true).await;
+
+        let client = reqwest::Client::new();
+        let install_resp = client
+            .post(format!("{gw_base}/__desktop/update/install"))
+            .header(header::COOKIE, &gate_cookie)
+            .header(header::ORIGIN, &gw_base)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(install_resp.status(), StatusCode::OK);
+        let expected_installer = tmp_dir
+            .join("upd-temp")
+            .join("NinjaNVR-Console-2.3.0-rc.24-windows-x64-setup.exe");
+        assert_eq!(
+            std::fs::read(&expected_installer).unwrap(),
+            b"MZ-verified-nsis-setup-2.3.0-rc.24"
+        );
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(
+            *captured.lock().unwrap(),
+            Some(UpdateRelaunchPlan::NsisSilentUpgrade {
+                installer_path: expected_installer
+            })
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn mid_flight_disable_prereleases_rechecks_and_discards_rc_candidate() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = listener.local_addr().unwrap();
+        let base = format!("http://{gh_addr}");
+        let slow_gh = Router::new().route(
+            "/releases",
+            get(move || {
+                let b = base.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    axum::Json(json!([{
+                        "tag_name": "v2.3.0-rc.24",
+                        "draft": false,
+                        "prerelease": true,
+                        "assets": [
+                            {
+                                "name": "NinjaNVR-Console-2.3.0-rc.24-windows-x64-portable.exe",
+                                "browser_download_url": format!("{b}/dl/p.exe"),
+                                "size": 1024
+                            },
+                            {
+                                "name": "NinjaNVR-Console-2.3.0-rc.24-windows-x64-SHA256SUMS.txt",
+                                "browser_download_url": format!("{b}/dl/sums.txt"),
+                                "size": 128
+                            }
+                        ]
+                    }]))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, slow_gh).await;
+        });
+
+        let nonce: u64 = rand::random();
+        let tmp_dir = std::env::temp_dir().join(format!("ninjanvr-gw-toctou-{nonce:016x}"));
+        let (state, gw_base, gate_cookie, _captured) =
+            setup_test_gateway(&tmp_dir, gh_addr, false).await;
+
+        let check_task = {
+            let st = state.clone();
+            tokio::spawn(async move { st.trigger_update_check(None).await.unwrap() })
+        };
+
+        // Wait until check is in-flight, then toggle include_prereleases -> false
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let client = reqwest::Client::new();
+        let toggle_resp = client
+            .post(format!("{gw_base}/__desktop/window"))
+            .header(header::COOKIE, &gate_cookie)
+            .header(header::ORIGIN, &gw_base)
+            .json(&json!({
+                "action": "set_update_include_prereleases",
+                "enabled": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(toggle_resp.status(), StatusCode::OK);
+
+        let final_snapshot = check_task.await.unwrap();
+        assert!(!final_snapshot.update.include_prereleases);
+        assert!(final_snapshot.update.available.is_none());
+        assert_eq!(final_snapshot.update.phase, DesktopUpdatePhase::UpToDate);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

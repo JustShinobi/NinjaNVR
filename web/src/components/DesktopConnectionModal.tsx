@@ -1,11 +1,13 @@
 import React, { useState } from "react";
 import {
   Check,
+  Download,
   ExternalLink,
   Maximize2,
   Monitor,
   Pin,
   Plus,
+  RefreshCw,
   Server,
   ShieldAlert,
   Trash2,
@@ -18,8 +20,11 @@ import {
   DesktopStatusPayload,
   DesktopWindowAction,
   activateDesktopProfile,
+  checkDesktopUpdate,
   deleteDesktopProfile,
   formatFingerprintBlocks,
+  formatUpdateByteProgress,
+  installDesktopUpdate,
   invokeDesktopWindowAction,
   normalizeDesktopServerUrl,
   probeDesktopServer,
@@ -50,6 +55,10 @@ export const DesktopConnectionModal: React.FC<DesktopConnectionModalProps> = ({
   const [hasExistingToken, setHasExistingToken] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [updateActionError, setUpdateActionError] = useState<{
+    phaseAtError: string;
+    message: string;
+  } | null>(null);
   const [pendingUntrustedTls, setPendingUntrustedTls] = useState<{
     normalizedUrl: string;
     sha256: string;
@@ -183,6 +192,58 @@ export const DesktopConnectionModal: React.FC<DesktopConnectionModalProps> = ({
       setErrorMsg(err instanceof Error ? err.message : t.desktop.connectionFailed);
     }
   };
+
+  const upd = status.update;
+  const updateTransitioning =
+    upd.phase === "downloading" ||
+    upd.phase === "verifying" ||
+    upd.phase === "installing" ||
+    upd.phase === "restarting";
+  const updateChecking = upd.phase === "checking";
+
+  const handleCheckUpdate = async () => {
+    setUpdateActionError(null);
+    try {
+      const next = await checkDesktopUpdate();
+      onStatusChange(next, false);
+    } catch (err) {
+      setUpdateActionError({
+        phaseAtError: upd.phase,
+        message: err instanceof Error ? err.message : t.desktop.connectionFailed,
+      });
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setUpdateActionError(null);
+    try {
+      const next = await installDesktopUpdate();
+      onStatusChange(next, false);
+    } catch (err) {
+      setUpdateActionError({
+        phaseAtError: upd.phase,
+        message: err instanceof Error ? err.message : t.desktop.connectionFailed,
+      });
+    }
+  };
+
+  const displayedUpdateError =
+    upd.error ??
+    (updateActionError && updateActionError.phaseAtError === upd.phase
+      ? updateActionError.message
+      : null);
+
+  const progressInfo = formatUpdateByteProgress(upd.downloaded_bytes, upd.total_bytes);
+  const updatePhaseLabel =
+    upd.phase === "downloading"
+      ? t.desktop.phaseDownloading
+      : upd.phase === "verifying"
+      ? t.desktop.phaseVerifying
+      : upd.phase === "installing"
+      ? t.desktop.phaseInstalling
+      : upd.phase === "restarting"
+      ? t.desktop.phaseRestarting
+      : null;
 
   return (
     <div
@@ -582,6 +643,175 @@ export const DesktopConnectionModal: React.FC<DesktopConnectionModalProps> = ({
               {t.desktop.minimizeToTrayLabel}
             </label>
           </div>
+        </section>
+
+        <section
+          className="nvr-subcard"
+          data-testid="desktop-self-update-section"
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+            padding: 12,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Download size={14} style={{ color: "var(--signal-accent-text)" }} aria-hidden="true" />
+              <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 700 }}>
+                {t.desktop.updateTitle}
+              </span>
+            </div>
+            <div className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+              <span>
+                {t.desktop.currentVersionLabel}: v{upd.current_version}
+              </span>
+              <span
+                style={{
+                  padding: "1px 6px",
+                  background: "var(--bg-panel)",
+                  border: "1px solid var(--border-hairline)",
+                  color: "var(--text-secondary)",
+                  borderRadius: 2,
+                }}
+              >
+                {upd.install_mode === "nsis_installer"
+                  ? t.desktop.installModeNsis
+                  : t.desktop.installModePortable}
+              </span>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <label className="nvr-cleanup-check nvr-desktop-check-label" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              <input
+                type="checkbox"
+                disabled={updateChecking || updateTransitioning}
+                checked={upd.include_prereleases}
+                onChange={(ev) =>
+                  void handleWindowAction({
+                    action: "set_update_include_prereleases",
+                    enabled: ev.target.checked,
+                  })
+                }
+              />
+              {t.desktop.includePrereleasesLabel}
+            </label>
+
+            <button
+              type="button"
+              className="nvr-btn sm"
+              data-testid="desktop-check-updates-btn"
+              disabled={updateChecking || updateTransitioning}
+              onClick={() => void handleCheckUpdate()}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              {updateChecking ? t.desktop.checkingUpdatesBtn : t.desktop.checkUpdatesBtn}
+            </button>
+          </div>
+
+          {upd.phase === "up_to_date" && !upd.available && (
+            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--signal-live-text)" }}>
+              {t.desktop.upToDateStatus} (v{upd.current_version})
+            </div>
+          )}
+
+          {upd.available && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                padding: 10,
+                background: "var(--signal-accent-tint)",
+                border: "1px solid var(--signal-accent-border)",
+                borderRadius: 3,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span className="mono" style={{ fontSize: "var(--text-sm)", fontWeight: 700, color: "var(--text-primary)" }}>
+                    {t.desktop.updateAvailableLabel}: v{upd.available.version}
+                  </span>
+                  <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", overflowWrap: "anywhere" }}>
+                    {upd.available.asset_name} ({(upd.available.asset_size_bytes / (1024 * 1024)).toFixed(1)} MB)
+                  </span>
+                </div>
+
+                {!updateTransitioning && (
+                  <button
+                    type="button"
+                    className="nvr-btn sm primary"
+                    data-testid="desktop-install-update-btn"
+                    disabled={updateChecking}
+                    onClick={() => void handleInstallUpdate()}
+                  >
+                    <Download size={13} aria-hidden="true" />
+                    {t.desktop.installAndReopenBtn}
+                  </button>
+                )}
+              </div>
+
+              {upd.available.release_notes_excerpt && !updateTransitioning && (
+                <pre
+                  className="mono"
+                  style={{
+                    margin: 0,
+                    maxHeight: 110,
+                    overflowY: "auto",
+                    whiteSpace: "pre-wrap",
+                    padding: "6px 8px",
+                    fontSize: "var(--text-xs)",
+                    background: "var(--bg-panel)",
+                    border: "1px solid var(--border-hairline)",
+                    color: "var(--text-secondary)",
+                    borderRadius: 2,
+                  }}
+                >
+                  {upd.available.release_notes_excerpt}
+                </pre>
+              )}
+            </div>
+          )}
+
+          {updateTransitioning && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }} role="status" aria-live="polite">
+              <div className="nvr-cleanup-progress-head mono" style={{ fontSize: "var(--text-xs)" }}>
+                <span className="nvr-cleanup-progress-phase">{updatePhaseLabel}</span>
+                {upd.phase === "downloading" && <span>{progressInfo.label}</span>}
+              </div>
+              <div
+                className={`nvr-cleanup-progress-track ${
+                  upd.phase !== "downloading" || progressInfo.ratio === null ? "is-indeterminate" : ""
+                }`}
+              >
+                <div
+                  className="nvr-cleanup-progress-fill"
+                  style={
+                    upd.phase === "downloading" && progressInfo.ratio !== null
+                      ? { transform: `scaleX(${progressInfo.ratio.toFixed(4)})` }
+                      : undefined
+                  }
+                />
+              </div>
+            </div>
+          )}
+
+          {displayedUpdateError && (
+            <div
+              role="alert"
+              style={{
+                padding: "8px 10px",
+                background: "var(--signal-alert-tint)",
+                border: "1px solid var(--signal-alert-border)",
+                color: "var(--signal-alert-text)",
+                borderRadius: 3,
+                fontSize: "var(--text-xs)",
+              }}
+            >
+              {displayedUpdateError}
+            </div>
+          )}
         </section>
       </div>
     </div>

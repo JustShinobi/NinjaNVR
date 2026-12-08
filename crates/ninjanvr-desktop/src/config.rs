@@ -46,6 +46,8 @@ pub struct DesktopConfig {
     pub prevent_display_sleep: bool,
     #[serde(default)]
     pub always_on_top: bool,
+    #[serde(default)]
+    pub update_include_prereleases: Option<bool>,
 }
 
 const fn default_true() -> bool {
@@ -60,6 +62,7 @@ impl Default for DesktopConfig {
             minimize_to_tray: true,
             prevent_display_sleep: true,
             always_on_top: false,
+            update_include_prereleases: None,
         }
     }
 }
@@ -263,5 +266,23 @@ mod tests {
         assert!(after_del.remove_profile("primary"));
         assert!(after_del.active_profile().is_none());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_desktop_config_json_without_update_fields_deserializes_cleanly() {
+        let legacy_json = r#"{
+            "active_profile_id": "nvr1",
+            "profiles": [
+                { "id": "nvr1", "name": "HQ", "url": "https://nvr.example.com:8971" }
+            ],
+            "minimize_to_tray": true,
+            "prevent_display_sleep": false,
+            "always_on_top": true
+        }"#;
+        let parsed: DesktopConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.update_include_prereleases, None);
+        assert_eq!(parsed.active_profile_id.as_deref(), Some("nvr1"));
+        assert!(!parsed.prevent_display_sleep);
+        assert!(parsed.always_on_top);
     }
 }

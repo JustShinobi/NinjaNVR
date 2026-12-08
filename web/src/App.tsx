@@ -24,6 +24,7 @@ import {
   invokeDesktopWindowAction,
   isDesktopShellRuntime,
   startDesktopSsoLogin,
+  subscribeDesktopEvents,
 } from "./utils/desktopBridge";
 import { formatBadgeCount, resolveMobileNavTabs } from "./utils/liveTileHud";
 import { useCompactViewport } from "./utils/useCompactViewport";
@@ -473,7 +474,8 @@ export const App: React.FC = () => {
   const [desktopModalOpen, setDesktopModalOpen] = useState(false);
   const [desktopSsoWaiting, setDesktopSsoWaiting] = useState(false);
   const [desktopReady, setDesktopReady] = useState<boolean>(() => !isDesktopShellRuntime());
-  const desktopSsoBaselineSeqRef = useRef<number>(0);
+  const desktopSsoBaselineSeqRef = useRef<number | null>(null);
+  const desktopOpenModalSeqRef = useRef<number | null>(null);
   const desktopAutoSsoAttemptedRef = useRef<boolean>(false);
   const desktopAwaitingProfile = Boolean(desktopStatus && !desktopStatus.active_profile_id);
 
@@ -483,13 +485,40 @@ export const App: React.FC = () => {
     void fetchDesktopStatus().then((st) => {
       if (cancelled) return;
       if (st) {
-        desktopSsoBaselineSeqRef.current = st.sso_completed_seq;
+        if (desktopSsoBaselineSeqRef.current === null) {
+          desktopSsoBaselineSeqRef.current = st.sso_completed_seq;
+        }
+        if (desktopOpenModalSeqRef.current === null) {
+          desktopOpenModalSeqRef.current = st.open_modal_seq;
+        }
       }
       setDesktopStatus(st);
       setDesktopReady(true);
     });
+    const unsubscribe = subscribeDesktopEvents((st) => {
+      if (cancelled) return;
+      if (desktopOpenModalSeqRef.current === null) {
+        desktopOpenModalSeqRef.current = st.open_modal_seq;
+      } else if (st.open_modal_seq > desktopOpenModalSeqRef.current) {
+        desktopOpenModalSeqRef.current = st.open_modal_seq;
+        setDesktopModalOpen(true);
+      }
+      setDesktopStatus(st);
+      setDesktopReady(true);
+      if (desktopSsoBaselineSeqRef.current === null) {
+        desktopSsoBaselineSeqRef.current = st.sso_completed_seq;
+      } else if (
+        !st.sso_in_progress &&
+        st.sso_completed_seq > desktopSsoBaselineSeqRef.current
+      ) {
+        desktopSsoBaselineSeqRef.current = st.sso_completed_seq;
+        setDesktopSsoWaiting(false);
+        window.location.reload();
+      }
+    });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, []);
 
@@ -515,7 +544,9 @@ export const App: React.FC = () => {
         setDesktopStatus(st);
         if (!st.sso_in_progress) {
           setDesktopSsoWaiting(false);
-          if (st.sso_completed_seq > desktopSsoBaselineSeqRef.current) {
+          if (desktopSsoBaselineSeqRef.current === null) {
+            desktopSsoBaselineSeqRef.current = st.sso_completed_seq;
+          } else if (st.sso_completed_seq > desktopSsoBaselineSeqRef.current) {
             desktopSsoBaselineSeqRef.current = st.sso_completed_seq;
             window.location.reload();
           }
@@ -2762,14 +2793,37 @@ export const App: React.FC = () => {
               type="button"
               data-testid="topbar-desktop-server-btn"
               className="nvr-btn sm mono nvr-header-aux nvr-header-btn"
-              aria-label={`${t.desktop.pillTooltip} (${desktopStatus.active_profile?.name || "NVR"})`}
-              title={`${t.desktop.pillTooltip} — ${desktopStatus.active_profile?.name || ""} (${desktopStatus.active_profile?.url || ""})`}
+              aria-label={`${t.desktop.pillTooltip} (${desktopStatus.active_profile?.name || "NVR"})${
+                desktopStatus.update?.available
+                  ? ` — ${t.desktop.updateAvailableLabel} v${desktopStatus.update.available.version}`
+                  : ""
+              }`}
+              title={`${t.desktop.pillTooltip} — ${desktopStatus.active_profile?.name || ""} (${desktopStatus.active_profile?.url || ""})${
+                desktopStatus.update?.available
+                  ? ` • ${t.desktop.updateAvailableLabel}: v${desktopStatus.update.available.version}`
+                  : ""
+              }`}
               onClick={() => setDesktopModalOpen(true)}
             >
               <Server size={12} aria-hidden="true" />
               <span className="nvr-header-label">
                 {desktopStatus.active_profile?.name || "NVR"}
               </span>
+              {desktopStatus.update?.available && (
+                <span
+                  data-testid="topbar-desktop-update-badge"
+                  style={{
+                    fontSize: "var(--text-xs)",
+                    padding: "0 5px",
+                    background: "var(--signal-accent-tint)",
+                    border: "1px solid var(--signal-accent-border)",
+                    color: "var(--signal-accent-text)",
+                    borderRadius: 2,
+                  }}
+                >
+                  {t.desktop.updatePillBadge}
+                </span>
+              )}
             </button>
           )}
           <button

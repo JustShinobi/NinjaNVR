@@ -1,11 +1,14 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_window_state::StateFlags;
 use url::Url;
 
@@ -15,6 +18,7 @@ use crate::gateway::{
     start_loopback_gateway,
 };
 use crate::power::set_display_awake_inhibitor;
+use crate::updater::{UpdateRelaunchPlan, cleanup_stale_update_artifacts};
 
 /// Chromium / WebView2 launch flags tuned for 24/7 multi-camera video-wall stability while
 /// preserving Wry's default Windows WebView2 feature suppressions (`msWebOOUI`, `msPdfOOUI`,
@@ -52,6 +56,8 @@ impl EmbeddedAssetProvider for TauriAssetProvider {
 struct TauriShellHooks {
     app: AppHandle,
     gateway: GatewayState,
+    quitting: Arc<AtomicBool>,
+    pending_relaunch: Arc<Mutex<Option<UpdateRelaunchPlan>>>,
     wall_seq: AtomicU32,
 }
 
@@ -127,7 +133,8 @@ impl DesktopShellHooks for TauriShellHooks {
                 Ok(None)
             }
             DesktopWindowAction::SetPreventDisplaySleep { .. }
-            | DesktopWindowAction::SetMinimizeToTray { .. } => Ok(None),
+            | DesktopWindowAction::SetMinimizeToTray { .. }
+            | DesktopWindowAction::SetUpdateIncludePrereleases { .. } => Ok(None),
         }
     }
 
@@ -176,6 +183,99 @@ impl DesktopShellHooks for TauriShellHooks {
     fn cancel_sso_popup(&self) {
         self.destroy_all_sso_windows();
     }
+
+    fn relaunch_for_update(&self, plan: UpdateRelaunchPlan) -> anyhow::Result<()> {
+        match &plan {
+            UpdateRelaunchPlan::PortableReplaced { executable_path } => {
+                if !executable_path.is_file() {
+                    anyhow::bail!(
+                        "Updated executable missing at {}",
+                        executable_path.display()
+                    );
+                }
+            }
+            UpdateRelaunchPlan::NsisSilentUpgrade { installer_path } => {
+                if !installer_path.is_file() {
+                    anyhow::bail!(
+                        "Staged NSIS installer missing at {}",
+                        installer_path.display()
+                    );
+                }
+            }
+        }
+
+        {
+            let mut guard = self
+                .pending_relaunch
+                .lock()
+                .map_err(|_| anyhow::anyhow!("pending relaunch lock poisoned"))?;
+            *guard = Some(plan);
+        }
+
+        // Request an orderly event-loop exit; actual single-instance lock teardown and child
+        // process launch run on the Main Thread inside `RunEvent::Exit` after WebView2 windows
+        // and `tauri-plugin-window-state` finish shutting down.
+        self.quitting.store(true, Ordering::Release);
+        self.destroy_all_sso_windows();
+        self.app.exit(0);
+        Ok(())
+    }
+}
+
+fn execute_relaunch_plan(plan: UpdateRelaunchPlan) -> anyhow::Result<()> {
+    match plan {
+        UpdateRelaunchPlan::PortableReplaced { executable_path } => {
+            Command::new(&executable_path)
+                .args(std::env::args_os().skip(1))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+        }
+        UpdateRelaunchPlan::NsisSilentUpgrade { installer_path } => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::UI::Shell::ShellExecuteW;
+                use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+                let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+                let mut file_w: Vec<u16> = installer_path.as_os_str().encode_wide().collect();
+                file_w.push(0);
+                let params_w: Vec<u16> = "/P /UPDATE /R\0".encode_utf16().collect();
+
+                // SAFETY: All PCWSTR buffers (`op_w`, `file_w`, `params_w`) are valid
+                // null-terminated UTF-16 slices outliving the synchronous `ShellExecuteW` call,
+                // and `hwnd`/`lpdirectory` are null pointers as permitted by the Win32 API.
+                let rc = unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        op_w.as_ptr(),
+                        file_w.as_ptr(),
+                        params_w.as_ptr(),
+                        std::ptr::null(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                if (rc as isize) <= 32 {
+                    anyhow::bail!(
+                        "ShellExecuteW failed to launch NSIS updater (code {})",
+                        rc as isize
+                    );
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new(&installer_path)
+                    .args(["/P", "/UPDATE", "/R"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn has_oidc_error_query(url: &Url) -> bool {
@@ -285,10 +385,12 @@ fn setup_system_tray(
     let open_item = MenuItemBuilder::with_id("open", "Open NinjaNVR Console").build(app)?;
     let wall_item = MenuItemBuilder::with_id("new_wall", "New Video-Wall Window").build(app)?;
     let fs_item = MenuItemBuilder::with_id("fullscreen", "Toggle Fullscreen (F11)").build(app)?;
+    let update_item =
+        MenuItemBuilder::with_id("check_updates", "Check for Updates...").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit NinjaNVR Console").build(app)?;
 
     let menu = MenuBuilder::new(app)
-        .items(&[&open_item, &wall_item, &fs_item, &quit_item])
+        .items(&[&open_item, &wall_item, &fs_item, &update_item, &quit_item])
         .build()?;
 
     let mut tray_builder = TrayIconBuilder::with_id("ninjanvr-tray")
@@ -338,6 +440,17 @@ fn setup_system_tray(
                     }
                 });
             }
+            "check_updates" => {
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+                let gw = hooks.gateway.clone();
+                tauri::async_runtime::spawn(async move {
+                    gw.request_open_desktop_modal_and_check_updates().await;
+                });
+            }
             "quit" => {
                 quitting.store(true, Ordering::Release);
                 set_display_awake_inhibitor(false);
@@ -356,8 +469,10 @@ fn setup_system_tray(
 pub fn run_desktop_app() -> anyhow::Result<()> {
     let quitting = Arc::new(AtomicBool::new(false));
     let quitting_for_win = quitting.clone();
+    let pending_relaunch: Arc<Mutex<Option<UpdateRelaunchPlan>>> = Arc::new(Mutex::new(None));
+    let pending_relaunch_for_setup = pending_relaunch.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
@@ -381,6 +496,10 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             });
 
             let gateway = GatewayState::new(config_path, vault_path, asset_provider)?;
+            let exe_for_cleanup = gateway.updater_endpoint.executable_path.clone();
+            let tmp_for_cleanup = gateway.updater_endpoint.temp_dir.clone();
+            cleanup_stale_update_artifacts(&exe_for_cleanup, &tmp_for_cleanup);
+
             let resolved_ver = app.package_info().version.to_string();
             tauri::async_runtime::block_on(async {
                 gateway.set_app_version(resolved_ver).await;
@@ -390,6 +509,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             let hooks = Arc::new(TauriShellHooks {
                 app: app_handle.clone(),
                 gateway: gateway.clone(),
+                quitting: quitting.clone(),
+                pending_relaunch: pending_relaunch_for_setup,
                 wall_seq: AtomicU32::new(1),
             });
             tauri::async_runtime::block_on(gateway.set_shell_hooks(hooks.clone()));
@@ -397,6 +518,16 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             let always_on_top = gateway.always_on_top_atomic();
             hooks.spawn_console_window("main", "NinjaNVR Console", always_on_top)?;
             let _ = setup_system_tray(&app_handle, hooks, quitting);
+
+            gateway.spawn_background_update_checker();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_stale_update_artifacts(&exe_for_cleanup, &tmp_for_cleanup);
+                })
+                .await;
+            });
+
             app.manage(gateway);
             Ok(())
         })
@@ -411,6 +542,20 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .build(tauri::generate_context!())
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    app.run(move |app_handle, event| {
+        if let RunEvent::Exit = event {
+            set_display_awake_inhibitor(false);
+            let maybe_plan = pending_relaunch.lock().ok().and_then(|mut g| g.take());
+            if let Some(plan) = maybe_plan {
+                tauri_plugin_single_instance::destroy(app_handle);
+                if let Err(err) = execute_relaunch_plan(plan) {
+                    tracing::error!("Failed to launch updated NinjaNVR Console: {err:#}");
+                }
+            }
+        }
+    });
+    Ok(())
 }

@@ -7,6 +7,42 @@ export interface DesktopServerProfileView {
   has_session_cookies: boolean;
 }
 
+export type DesktopInstallMode = "portable" | "nsis_installer";
+
+export type DesktopUpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "installing"
+  | "restarting"
+  | "error";
+
+export interface AvailableReleaseView {
+  tag_name: string;
+  version: string;
+  prerelease: boolean;
+  published_at: string | null;
+  html_url: string | null;
+  asset_name: string;
+  asset_size_bytes: number;
+  release_notes_excerpt: string | null;
+}
+
+export interface DesktopUpdateSnapshot {
+  install_mode: DesktopInstallMode;
+  current_version: string;
+  include_prereleases: boolean;
+  phase: DesktopUpdatePhase;
+  available: AvailableReleaseView | null;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  last_checked_epoch_ms: number | null;
+  error: string | null;
+}
+
 export interface DesktopStatusPayload {
   desktop: boolean;
   version: string;
@@ -19,6 +55,8 @@ export interface DesktopStatusPayload {
   fullscreen: boolean;
   sso_in_progress: boolean;
   sso_completed_seq: number;
+  open_modal_seq: number;
+  update: DesktopUpdateSnapshot;
 }
 
 export interface DesktopProbeResult {
@@ -49,6 +87,7 @@ export type DesktopWindowAction =
   | { action: "set_always_on_top"; enabled: boolean }
   | { action: "set_prevent_display_sleep"; enabled: boolean }
   | { action: "set_minimize_to_tray"; enabled: boolean }
+  | { action: "set_update_include_prereleases"; enabled: boolean }
   | { action: "spawn_wall_window" };
 
 declare global {
@@ -188,4 +227,137 @@ export async function startDesktopSsoLogin(): Promise<{ started: boolean }> {
     body: "{}",
   });
 }
+
+export async function checkDesktopUpdate(
+  includePrereleases?: boolean
+): Promise<DesktopStatusPayload> {
+  const body =
+    typeof includePrereleases === "boolean"
+      ? JSON.stringify({ include_prereleases: includePrereleases })
+      : "{}";
+  return desktopJsonRequest<DesktopStatusPayload>("/__desktop/update/check", {
+    method: "POST",
+    body,
+  });
+}
+
+export async function installDesktopUpdate(): Promise<DesktopStatusPayload> {
+  return desktopJsonRequest<DesktopStatusPayload>("/__desktop/update/install", {
+    method: "POST",
+    body: "{}",
+  });
+}
+
+export function formatUpdateByteProgress(
+  downloadedBytes: number,
+  totalBytes: number | null
+): { ratio: number | null; label: string } {
+  const safeDown = Math.max(0, downloadedBytes);
+  const toMb = (b: number) => `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  if (totalBytes && totalBytes > 0) {
+    const clampedRatio = Math.min(1, Math.max(0, safeDown / totalBytes));
+    const pct = Math.round(clampedRatio * 100);
+    return {
+      ratio: clampedRatio,
+      label: `${pct}% (${toMb(safeDown)} / ${toMb(totalBytes)})`,
+    };
+  }
+  return {
+    ratio: null,
+    label: toMb(safeDown),
+  };
+}
+
+const DESKTOP_EVENTS_BROADCAST_CHANNEL = "ninjanvr-desktop-events";
+const DESKTOP_SSE_LEADER_LOCK = "ninjanvr-desktop-sse-leader";
+
+function openDirectDesktopSse(
+  onPayload: (payload: DesktopStatusPayload) => void
+): () => void {
+  const es = new EventSource("/__desktop/events", { withCredentials: true });
+  const handler = (ev: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(String(ev.data)) as DesktopStatusPayload;
+      if (parsed && parsed.desktop) {
+        onPayload(parsed);
+      }
+    } catch {
+      // Ignore malformed SSE keep-alive or transient payload
+    }
+  };
+  es.addEventListener("status", handler as EventListener);
+  return () => {
+    es.removeEventListener("status", handler as EventListener);
+    es.close();
+  };
+}
+
+export function subscribeDesktopEvents(
+  onStatus: (payload: DesktopStatusPayload) => void
+): () => void {
+  if (!isDesktopShellRuntime() || typeof EventSource === "undefined") {
+    return () => {};
+  }
+
+  const hasWebLocks =
+    typeof navigator !== "undefined" &&
+    typeof navigator.locks?.request === "function";
+  const hasBroadcast = typeof BroadcastChannel !== "undefined";
+
+  if (!hasWebLocks || !hasBroadcast) {
+    return openDirectDesktopSse(onStatus);
+  }
+
+  let disposed = false;
+  let closeLeaderSse: (() => void) | null = null;
+  let releaseLeaderLock: (() => void) | null = null;
+  const abortCtrl = new AbortController();
+  const channel = new BroadcastChannel(DESKTOP_EVENTS_BROADCAST_CHANNEL);
+  channel.onmessage = (ev: MessageEvent<DesktopStatusPayload>) => {
+    if (!disposed && ev.data && ev.data.desktop) {
+      onStatus(ev.data);
+    }
+  };
+
+  void navigator.locks
+    .request(
+      DESKTOP_SSE_LEADER_LOCK,
+      { mode: "exclusive", signal: abortCtrl.signal },
+      async () => {
+        if (disposed) return;
+        closeLeaderSse = openDirectDesktopSse((payload) => {
+          if (disposed) return;
+          onStatus(payload);
+          try {
+            channel.postMessage(payload);
+          } catch {
+            // Ignore closed channel during teardown
+          }
+        });
+        await new Promise<void>((resolve) => {
+          if (disposed) {
+            resolve();
+            return;
+          }
+          releaseLeaderLock = resolve;
+        });
+        closeLeaderSse?.();
+        closeLeaderSse = null;
+      }
+    )
+    .catch(() => {
+      // Aborted while waiting as follower window; nothing to do.
+    });
+
+  return () => {
+    disposed = true;
+    abortCtrl.abort();
+    closeLeaderSse?.();
+    closeLeaderSse = null;
+    releaseLeaderLock?.();
+    releaseLeaderLock = null;
+    channel.close();
+  };
+}
+
 
