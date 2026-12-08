@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum_extra::extract::cookie::CookieJar;
+use futures_util::stream::{self, StreamExt as _};
 use ninjanvr_config::NINJANVR_VERSION;
 use ninjanvr_db::EventFilter;
 use serde::Deserialize;
@@ -122,6 +123,14 @@ pub struct McpJsonRpcRequest {
     pub params: Value,
 }
 
+const MCP_SSE_MAX_STREAM_DURATION: Duration = Duration::from_secs(30 * 60);
+
+struct McpSseStreamState {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+}
+
 /// Handles `GET /api/mcp` for MCP Streamable HTTP clients:
 /// returns a keep-alive `text/event-stream` when `Accept` includes `text/event-stream`,
 /// or a `200 OK` JSON endpoint descriptor otherwise.
@@ -148,7 +157,46 @@ pub async fn api_mcp_get_handler(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"));
     if accepts_sse {
-        let stream = futures_util::stream::empty::<Result<SseEvent, Infallible>>();
+        let shutdown_rx = state.shutdown_tx.subscribe();
+        if *shutdown_rx.borrow() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "message": "Server is shutting down"
+                })),
+            )
+                .into_response();
+        }
+        let Ok(permit) = state.mcp_sse_semaphore.clone().try_acquire_owned() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "message": "Too many concurrent MCP SSE streams"
+                })),
+            )
+                .into_response();
+        };
+        let deadline = tokio::time::Instant::now() + MCP_SSE_MAX_STREAM_DURATION;
+        let sse_state = McpSseStreamState {
+            _permit: permit,
+            shutdown_rx,
+            deadline,
+        };
+        // Emit an immediate comment frame and keep the SSE stream open so Streamable HTTP
+        // clients receive headers promptly without reconnecting in a tight loop after an empty EOF,
+        // while still closing cleanly on server shutdown or max stream lifetime.
+        let keepalive_wait = stream::unfold(sse_state, |mut st| async move {
+            if *st.shutdown_rx.borrow() {
+                return Option::<(Result<SseEvent, Infallible>, McpSseStreamState)>::None;
+            }
+            tokio::select! {
+                _ = st.shutdown_rx.changed() => None,
+                _ = tokio::time::sleep_until(st.deadline) => None,
+            }
+        });
+        let stream =
+            stream::once(async { Ok::<_, Infallible>(SseEvent::default().comment("connected")) })
+                .chain(keepalive_wait);
         Sse::new(stream)
             .keep_alive(
                 KeepAlive::new()

@@ -1419,6 +1419,96 @@ version: 0.18-0
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.starts_with("text/event-stream"))
     );
+    let mut mcp_sse_body = r_mcp_sse.into_body().into_data_stream();
+    let first_sse_chunk = tokio::time::timeout(Duration::from_secs(2), mcp_sse_body.next())
+        .await
+        .expect("SSE response must flush initial frame immediately")
+        .expect("SSE stream must not end immediately with EOF")
+        .expect("SSE initial frame must not fail");
+    let first_sse_text = String::from_utf8_lossy(&first_sse_chunk);
+    assert!(
+        first_sse_text.contains(": connected"),
+        "expected initial SSE comment frame, got: {first_sse_text:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), mcp_sse_body.next())
+            .await
+            .is_err(),
+        "GET /api/mcp SSE stream must remain open for server pushes instead of terminating immediately"
+    );
+
+    // Triggering shutdown must terminate the SSE stream cleanly so connection drain does not hang,
+    // and releasing the response drops the MCP SSE concurrency permit cleanly.
+    let _ = state.shutdown_tx.send(true);
+    let eof_frame = tokio::time::timeout(Duration::from_secs(2), mcp_sse_body.next())
+        .await
+        .expect("SSE stream must close promptly on shutdown");
+    assert!(eof_frame.is_none(), "expected EOF on shutdown, got frame");
+    drop(mcp_sse_body);
+    let _ = state.shutdown_tx.send(false);
+
+    // Exhausting mcp_sse_semaphore must fail closed with 503 instead of consuming global HTTP slots.
+    let held_permits = state
+        .mcp_sse_semaphore
+        .clone()
+        .try_acquire_many_owned(64)
+        .expect("dropping SSE stream must have released all 64 MCP SSE permits");
+    let r_mcp_sse_busy = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/mcp")
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mcp_sse_busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(held_permits);
+
+    // Non-SSE GET returns JSON descriptor and `metrics` scope stays forbidden (403).
+    let r_mcp_json = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/mcp")
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .header(header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mcp_json.status(), StatusCode::OK);
+    let mcp_info: Value =
+        serde_json::from_slice(&to_bytes(r_mcp_json.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(mcp_info["name"], "ninjanvr-mcp");
+
+    let metrics_jwt = mint_jwt_with_iat(
+        &state.jwt_secret,
+        "prometheus",
+        "metrics",
+        Some("*"),
+        unix_now_u64() + 1,
+    );
+    let r_mcp_metrics = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {metrics_jwt}"))
+                .header(header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mcp_metrics.status(), StatusCode::FORBIDDEN);
 
     let r_mcp_res = app
         .clone()
