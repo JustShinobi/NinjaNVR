@@ -7,7 +7,7 @@ K3S_HOST      ?= localhost
 K8S_NAMESPACE ?= ninjanvr
 K8S_DEPLOY    ?= ninjanvr
 
-.PHONY: verify check hooks privacy semver test build build-ui docs-dev docs-build image fast-ui logs status help
+.PHONY: verify check hooks privacy semver test build build-ui desktop-win docs-dev docs-build image fast-ui logs status help
 
 verify:
 	./scripts/ci/verify
@@ -38,6 +38,9 @@ docs-build:
 
 build: build-ui
 	cargo build --release --bin ninjanvr
+
+desktop-win:
+	./scripts/desktop/build-windows.sh
 
 image:
 	docker build -t $(IMAGE) .

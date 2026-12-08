@@ -2478,6 +2478,56 @@ input[type="range"] {
   display: none;
 }
 
+[data-testid="topbar-desktop-server-btn"] .nvr-header-label {
+  max-inline-size: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  vertical-align: bottom;
+}
+
+.nvr-desktop-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(5, 7, 10, 0.76);
+}
+
+.nvr-desktop-modal-backdrop.is-onboarding {
+  background: var(--bg-deep);
+}
+
+.nvr-desktop-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.nvr-desktop-check-label input[type="checkbox"] {
+  inline-size: 16px;
+  block-size: 16px;
+  flex-shrink: 0;
+  accent-color: var(--signal-accent);
+  cursor: pointer;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .nvr-desktop-check-label,
+  .nvr-desktop-modal-backdrop .nvr-input {
+    min-block-size: 44px;
+  }
+  .nvr-desktop-check-label input[type="checkbox"] {
+    inline-size: 20px;
+    block-size: 20px;
+  }
+}
+
 @media (max-width: 1860px) {
   .nvr-nav .nvr-kbd,
   .nvr-header-btn .nvr-header-label {
@@ -2524,6 +2574,21 @@ input[type="range"] {
 @media (min-width: 768px) and (max-width: 900px) {
   .nvr-header .nvr-brand-title {
     display: none;
+  }
+  .nvr-header {
+    padding: 0 6px;
+    gap: 4px;
+  }
+  .nvr-nav,
+  .nvr-header-right {
+    gap: 2px;
+  }
+  .nvr-nav-btn {
+    padding: 0 3px;
+  }
+  .nvr-header .nvr-profile-seg .nvr-btn.sm,
+  .nvr-header-right > .nvr-header-btn.nvr-btn.sm {
+    padding-inline: 5px;
   }
 }
 
@@ -4419,6 +4484,10 @@ input[type="range"] {
   font-size: var(--text-md);
   text-align: left;
   cursor: pointer;
+}
+
+.nvr-sheet-link > svg {
+  flex-shrink: 0;
 }
 
 .nvr-sheet-link.active {

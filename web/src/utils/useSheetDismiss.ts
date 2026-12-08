@@ -77,11 +77,13 @@ export function trapSheetTabNavigation(
  */
 export function useSheetDismiss<T extends HTMLElement>(
   open: boolean,
-  onClose: () => void
+  onClose: () => void,
+  options?: { dismissible?: boolean }
 ) {
   const sheetRef = useRef<T | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const dismissible = options?.dismissible !== false;
 
   useEffect(() => {
     if (!open || typeof document === "undefined") return;
@@ -98,7 +100,7 @@ export function useSheetDismiss<T extends HTMLElement>(
     }
 
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && dismissible) {
         e.preventDefault();
         onCloseRef.current();
         return;
@@ -114,7 +116,7 @@ export function useSheetDismiss<T extends HTMLElement>(
         opener.focus?.();
       }
     };
-  }, [open]);
+  }, [open, dismissible]);
 
   return sheetRef;
 }

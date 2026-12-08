@@ -66,6 +66,14 @@ jobs:
           bun run --cwd web test
           bun run --cwd web build
 
+      - name: Install Linux desktop system headers for Tauri workspace check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:

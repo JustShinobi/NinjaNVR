@@ -30,3 +30,6 @@ local/
 .local/
 /temp/
 temp/
+/release/
+/artifacts/
+/crates/ninjanvr-desktop/gen/

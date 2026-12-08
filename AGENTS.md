@@ -12,6 +12,7 @@
 - `crates/ninjanvr-vod`: ISO-BMFF fMP4 HLS VOD remuxing.
 - `crates/ninjanvr-comms`: WebSocket (`/ws`) and MQTT event publishing.
 - `crates/ninjanvr-server`: Axum HTTP/TLS server, API routes, camera drivers, and SPA serving.
+- `crates/ninjanvr-desktop`: Tauri v2 native Windows desktop & multi-monitor video-wall console (`make desktop-win`).
 - `web/`: React 19 + TypeScript + Vite operator console.
 
 ## Architectural Decisions That Affect Changes

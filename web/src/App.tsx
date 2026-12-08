@@ -13,9 +13,18 @@ import {
   Moon,
   MoreHorizontal,
   RefreshCw,
+  Server,
   Sun,
   X,
 } from "lucide-react";
+import { DesktopConnectionModal } from "./components/DesktopConnectionModal";
+import {
+  DesktopStatusPayload,
+  fetchDesktopStatus,
+  invokeDesktopWindowAction,
+  isDesktopShellRuntime,
+  startDesktopSsoLogin,
+} from "./utils/desktopBridge";
 import { formatBadgeCount, resolveMobileNavTabs } from "./utils/liveTileHud";
 import { useCompactViewport } from "./utils/useCompactViewport";
 import { useSheetDismiss } from "./utils/useSheetDismiss";
@@ -459,6 +468,63 @@ export const App: React.FC = () => {
   const [logSearch, setLogSearch] = useState("");
   const [logPaused, setLogPaused] = useState(false);
 
+  // Desktop Tauri shell state (inactive in standard browser deployments)
+  const [desktopStatus, setDesktopStatus] = useState<DesktopStatusPayload | null>(null);
+  const [desktopModalOpen, setDesktopModalOpen] = useState(false);
+  const [desktopSsoWaiting, setDesktopSsoWaiting] = useState(false);
+  const [desktopReady, setDesktopReady] = useState<boolean>(() => !isDesktopShellRuntime());
+  const desktopSsoBaselineSeqRef = useRef<number>(0);
+  const desktopAutoSsoAttemptedRef = useRef<boolean>(false);
+  const desktopAwaitingProfile = Boolean(desktopStatus && !desktopStatus.active_profile_id);
+
+  useEffect(() => {
+    if (!isDesktopShellRuntime()) return;
+    let cancelled = false;
+    void fetchDesktopStatus().then((st) => {
+      if (cancelled) return;
+      if (st) {
+        desktopSsoBaselineSeqRef.current = st.sso_completed_seq;
+      }
+      setDesktopStatus(st);
+      setDesktopReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isDesktopShellRuntime()) return;
+    const onF11 = (ev: KeyboardEvent) => {
+      if (ev.key === "F11") {
+        ev.preventDefault();
+        void invokeDesktopWindowAction({ action: "toggle_fullscreen" })
+          .then((st) => setDesktopStatus(st))
+          .catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onF11);
+    return () => window.removeEventListener("keydown", onF11);
+  }, []);
+
+  useEffect(() => {
+    if (!desktopSsoWaiting || !isDesktopShellRuntime()) return;
+    const timer = window.setInterval(() => {
+      void fetchDesktopStatus().then((st) => {
+        if (!st) return;
+        setDesktopStatus(st);
+        if (!st.sso_in_progress) {
+          setDesktopSsoWaiting(false);
+          if (st.sso_completed_seq > desktopSsoBaselineSeqRef.current) {
+            desktopSsoBaselineSeqRef.current = st.sso_completed_seq;
+            window.location.reload();
+          }
+        }
+      });
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [desktopSsoWaiting]);
+
   const toastTimerRef = useRef<number | null>(null);
   const notifiedCleanupTerminalRef = useRef<Map<string, string>>(new Map());
   const localeRef = useRef(locale);
@@ -859,6 +925,9 @@ export const App: React.FC = () => {
 
   // Zero-401 session preflight via public GET /api/auth/providers before hydrating protected endpoints
   useEffect(() => {
+    if (!desktopReady || desktopAwaitingProfile) {
+      return;
+    }
     if (sessionPreflightDone && !manualLogoutRef.current) {
       return;
     }
@@ -894,7 +963,18 @@ export const App: React.FC = () => {
               !manualLogoutRef.current &&
               !oidcErr
             ) {
-              window.location.href = "/api/auth/oidc/login";
+              if (isDesktopShellRuntime()) {
+                if (!desktopAutoSsoAttemptedRef.current) {
+                  desktopAutoSsoAttemptedRef.current = true;
+                  desktopSsoBaselineSeqRef.current =
+                    desktopStatus?.sso_completed_seq ?? 0;
+                  void startDesktopSsoLogin()
+                    .then(() => setDesktopSsoWaiting(true))
+                    .catch(() => setDesktopSsoWaiting(false));
+                }
+              } else {
+                window.location.href = "/api/auth/oidc/login";
+              }
             }
             return;
           }
@@ -909,13 +989,14 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [authNeeded]);
+  }, [authNeeded, desktopReady, desktopAwaitingProfile]);
 
   // Initial bootstrap + filter reconciliation (runs only once session preflight confirms auth)
   useEffect(() => {
+    if (!desktopReady || desktopAwaitingProfile) return;
     if (!sessionPreflightDone || authNeeded) return;
     void fetchCoreData();
-  }, [fetchCoreData, authNeeded, sessionPreflightDone]);
+  }, [fetchCoreData, authNeeded, sessionPreflightDone, desktopReady, desktopAwaitingProfile]);
 
   // Event-driven `/ws` first: 60s safety heartbeat when `/ws` is healthy,
   // 10s fallback polling ONLY when `/ws` is disconnected or export jobs are running.
@@ -930,7 +1011,7 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
-    if (authNeeded) return;
+    if (!desktopReady || desktopAwaitingProfile || authNeeded) return;
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
         return;
@@ -938,11 +1019,18 @@ export const App: React.FC = () => {
       void fetchCoreDataRef.current();
     }, pollIntervalMs);
     return () => window.clearInterval(timer);
-  }, [authNeeded, pollIntervalMs]);
+  }, [authNeeded, pollIntervalMs, desktopReady, desktopAwaitingProfile]);
 
   // Reconcile immediately when operator returns to a backgrounded tab
   useEffect(() => {
-    if (authNeeded || typeof document === "undefined") return;
+    if (
+      !desktopReady ||
+      desktopAwaitingProfile ||
+      authNeeded ||
+      typeof document === "undefined"
+    ) {
+      return;
+    }
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         void fetchCoreDataRef.current();
@@ -950,11 +1038,13 @@ export const App: React.FC = () => {
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [authNeeded]);
+  }, [authNeeded, desktopReady, desktopAwaitingProfile]);
 
   // Connect to /ws for real-time camera_activity, stats, reviews, events, config, and exports
   useEffect(() => {
-    if (!authChecked || authNeeded) return;
+    if (!desktopReady || desktopAwaitingProfile || !authChecked || authNeeded) {
+      return;
+    }
     let closed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
@@ -1223,6 +1313,8 @@ export const App: React.FC = () => {
   }, [
     authChecked,
     authNeeded,
+    desktopReady,
+    desktopAwaitingProfile,
     appendStatsSample,
     notify,
     setCameraActivity,
@@ -1960,6 +2052,35 @@ export const App: React.FC = () => {
       ? t.security.home
       : t.security.disarmed;
 
+  const handleDesktopStatusChange = (
+    next: DesktopStatusPayload,
+    serverSwitched: boolean
+  ) => {
+    setDesktopStatus(next);
+    if (serverSwitched) {
+      setDesktopModalOpen(false);
+      window.location.reload();
+    }
+  };
+
+  if (!desktopReady) {
+    return <div className="nvr-shell" />;
+  }
+
+  if (desktopStatus && !desktopStatus.active_profile_id) {
+    return (
+      <div className="nvr-shell">
+        <DesktopConnectionModal
+          status={desktopStatus}
+          open={true}
+          onboardingRequired={true}
+          onClose={() => {}}
+          onStatusChange={handleDesktopStatusChange}
+        />
+      </div>
+    );
+  }
+
   if (!authChecked) {
     return <div className="nvr-shell" />;
   }
@@ -2149,25 +2270,89 @@ export const App: React.FC = () => {
           >
             {loginBusy ? t.auth.signingIn : t.auth.signIn}
           </button>
-          {authProviders.oidc?.enabled && (
-            <a
-              href="/api/auth/oidc/login"
-              className="nvr-btn mono"
+          {authProviders.oidc?.enabled &&
+            (isDesktopShellRuntime() ? (
+              <button
+                type="button"
+                className="nvr-btn mono"
+                disabled={desktopSsoWaiting}
+                onClick={() => {
+                  desktopSsoBaselineSeqRef.current =
+                    desktopStatus?.sso_completed_seq ?? 0;
+                  void startDesktopSsoLogin()
+                    .then(() => setDesktopSsoWaiting(true))
+                    .catch((err) => {
+                      setDesktopSsoWaiting(false);
+                      setLoginError(
+                        err instanceof Error ? err.message : t.desktop.connectionFailed
+                      );
+                    });
+                }}
+                style={{
+                  minHeight: 40,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  border: "1px solid var(--signal-accent)",
+                  color: "var(--signal-accent-text)",
+                }}
+              >
+                {desktopSsoWaiting
+                  ? t.desktop.ssoWaiting
+                  : t.auth.ssoSignIn.replace(
+                      "{provider}",
+                      authProviders.oidc.provider_name || "SSO"
+                    )}
+              </button>
+            ) : (
+              <a
+                href="/api/auth/oidc/login"
+                className="nvr-btn mono"
+                style={{
+                  minHeight: 40,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  textDecoration: "none",
+                  border: "1px solid var(--signal-accent)",
+                  color: "var(--signal-accent-text)",
+                }}
+              >
+                {t.auth.ssoSignIn.replace(
+                  "{provider}",
+                  authProviders.oidc.provider_name || "SSO"
+                )}
+              </a>
+            ))}
+          {desktopStatus && (
+            <button
+              type="button"
+              className="nvr-btn sm mono"
+              title={`${t.desktop.switchServerBtn}${
+                desktopStatus.active_profile ? ` (${desktopStatus.active_profile.name})` : ""
+              }`}
+              onClick={() => setDesktopModalOpen(true)}
               style={{
-                minHeight: 40,
-                display: "flex",
-                alignItems: "center",
                 justifyContent: "center",
-                textDecoration: "none",
-                border: "1px solid var(--signal-accent)",
-                color: "var(--signal-accent-text)",
+                width: "100%",
+                maxWidth: "100%",
+                minWidth: 0,
+                overflow: "hidden",
               }}
             >
-              {t.auth.ssoSignIn.replace(
-                "{provider}",
-                authProviders.oidc.provider_name || "SSO"
-              )}
-            </a>
+              <Server size={13} style={{ flexShrink: 0 }} aria-hidden="true" />
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  minWidth: 0,
+                }}
+              >
+                {t.desktop.switchServerBtn}
+                {desktopStatus.active_profile ? ` (${desktopStatus.active_profile.name})` : ""}
+              </span>
+            </button>
           )}
           <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: 6 }}>
             <span className="mono" style={{ color: "var(--text-muted)", fontSize: 11 }}>
@@ -2175,6 +2360,15 @@ export const App: React.FC = () => {
             </span>
           </div>
         </form>
+        {desktopStatus && (
+          <DesktopConnectionModal
+            status={desktopStatus}
+            open={desktopModalOpen}
+            onboardingRequired={false}
+            onClose={() => setDesktopModalOpen(false)}
+            onStatusChange={handleDesktopStatusChange}
+          />
+        )}
       </div>
     );
   }
@@ -2563,6 +2757,21 @@ export const App: React.FC = () => {
             <span className="nvr-divider nvr-telemetry-perf" aria-hidden="true" />
             <span className="nvr-telemetry-perf">{totalFps}</span>
           </button>
+          {desktopStatus && (
+            <button
+              type="button"
+              data-testid="topbar-desktop-server-btn"
+              className="nvr-btn sm mono nvr-header-aux nvr-header-btn"
+              aria-label={`${t.desktop.pillTooltip} (${desktopStatus.active_profile?.name || "NVR"})`}
+              title={`${t.desktop.pillTooltip} — ${desktopStatus.active_profile?.name || ""} (${desktopStatus.active_profile?.url || ""})`}
+              onClick={() => setDesktopModalOpen(true)}
+            >
+              <Server size={12} aria-hidden="true" />
+              <span className="nvr-header-label">
+                {desktopStatus.active_profile?.name || "NVR"}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className="nvr-btn sm mono nvr-header-aux nvr-header-btn"
@@ -3047,6 +3256,22 @@ export const App: React.FC = () => {
             <div className="nvr-sheet-row">
               <span className="mono">{headerTelemetry.channelBadge} · CPU {sysCpu} · {totalFps}</span>
             </div>
+            {desktopStatus && (
+              <button
+                type="button"
+                className="nvr-sheet-link"
+                onClick={() => {
+                  setMobileMoreOpen(false);
+                  setDesktopModalOpen(true);
+                }}
+              >
+                <Server size={16} aria-hidden="true" />
+                <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                  {t.desktop.switchServerBtn}
+                  {desktopStatus.active_profile ? ` (${desktopStatus.active_profile.name})` : ""}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               className="nvr-sheet-link"
@@ -3167,6 +3392,15 @@ export const App: React.FC = () => {
             </div>
           </section>
         </div>
+      )}
+      {desktopStatus && (
+        <DesktopConnectionModal
+          status={desktopStatus}
+          open={desktopModalOpen}
+          onboardingRequired={false}
+          onClose={() => setDesktopModalOpen(false)}
+          onStatusChange={handleDesktopStatusChange}
+        />
       )}
     </div>
   );

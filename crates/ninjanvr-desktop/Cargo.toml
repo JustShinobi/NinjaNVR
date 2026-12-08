@@ -1,0 +1,60 @@
+[package]
+name = "ninjanvr-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Tauri v2 native Windows desktop & video-wall console for NinjaNVR"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ninjanvr-console"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+axum-extra.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+futures-util.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-native-certs = "0.8"
+bytes.workspace = true
+base64.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+cookie = "0.18"
+url = "2.5"
+
+tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
+tauri-plugin-window-state = "2.5"
+tauri-plugin-single-instance = "2.5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+] }
+
+[dev-dependencies]
+rcgen.workspace = true
