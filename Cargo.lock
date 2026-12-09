@@ -2848,7 +2848,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "ninjanvr-comms"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "ninjanvr-config",
@@ -2861,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "ninjanvr-config"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2874,7 +2874,7 @@ dependencies = [
 
 [[package]]
 name = "ninjanvr-db"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "ninjanvr-infer"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "ninjanvr-media"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2959,7 +2959,7 @@ dependencies = [
 
 [[package]]
 name = "ninjanvr-server"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "ninjanvr-track"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "ninjanvr-config",
@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "ninjanvr-vision"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "image",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "ninjanvr-vod"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "bytes",

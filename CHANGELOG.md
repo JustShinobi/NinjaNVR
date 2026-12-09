@@ -4,6 +4,57 @@ All notable changes to **NinjaNVR** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-09
+
+### Features
+- **desktop:** split independent desktop-v* release track and direct download links (`cff8577`)
+- **desktop:** add GitHub Releases self-update and relaunch pipeline (`96b7373`)
+- **desktop:** add Tauri v2 Windows video-wall console and release pipeline (`d38594c`)
+- **web:** park off-screen live MSE tiles with a viewport decode guard (#126) (`8f1f434`)
+- **server,db,web:** add async storage cleanup jobs with ws progress and cancel (`9f1c60b`)
+- **server,db,web:** add granular storage breakdown and cleanup controls (#105) (`be6ad3c`)
+- **web:** add 3-way stream quality selector and live resolution telemetry (`d833412`)
+- **server:** decouple openmetrics listener on port 9091 from auth routers (#102) (`1b26e3f`)
+- **web:** refine timeline trim monitor, timestamp thumbnails, pan isolation, and export studio (`3e4cea1`)
+- **server,media:** add 2-tier timeline preview frames, cold-tier export, and async job queue (`596abf7`)
+- **media,config,web:** support preview.quality off and purge disabled previews (`3d9f8fd`)
+
+### Performance
+- **web:** add sub-pixel 1:1 trim handle physics, direct dom scrub, and gpu vod seek (`e4fa981`)
+- **media:** cap threads and skip non-video streams in historical frame decode (`cb59912`)
+- **server,db:** speed up stream probes, dahua cgi digest, and stats queries (`8ba482a`)
+
+### Bug Fixes
+- **mcp:** emit initial sse event and bound stream lifecycle (`8434211`)
+- **server:** reject symlinks while loading preview frames (#124) (`d545434`)
+- **live:** reject incomplete go2rtc gateway HTTP responses (#122) (`62049f2`)
+- **vod:** preserve all sync samples when stss is absent (#121) (`21b393a`)
+- **server:** contain preview frame writes within media directory (#113) (`83b644c`)
+- **media,server:** serialize export cancel temp cleanup and live test jwt iat (#114) (`e167758`)
+- **server,db,web:** stabilize storage clear ux and speed up batch media purge (#107) (`dc2004b`)
+- **media:** propagate export cancellation on drop and reap thumbnail child (#104) (`b5aed92`)
+- **server,media,track,vod,web,ci:** remediate runtime storm, zero-fork audio, vod, ci gate, and a11y (#103) (`7eaf1df`)
+- **web,server,db:** remediate day-0 auth bootstrap, rbac, tz calendar, and studio ux (`9f64c88`)
+- **docker:** add privilege-drop entrypoint with legacy hostpath upgrade safety (`e413796`)
+- **server,media:** serialize worker reconciliation, flush vod cache on sync, and tighten plate scoping (`7a0f25b`)
+- **web:** allow review detail actions wrap, 44px queue header buttons, and tile focus restore (`196af22`)
+- **web:** resolve review subbar wrap, 44px touch overrides, date filter isolation, and sibling sliders (`348ba60`)
+- **web:** remediate shell ws reactivity, lazy chunks, live audio, tile themes, sync transport, and timeline a11y (`c6c4cd3`)
+- **db,config,media,vision,infer:** add wal read pool, dynamic recorder supervision, and multi-slot infer (`74ee51a`)
+- **ci,docker:** pin supply-chain digests, run non-root, and harden privacy gate (`a209e70`)
+- **web:** wire console workspaces to workbench, vod playhead, and fenced triage state (`85a58cb`)
+- **web:** add config workbench, archive playback, media url policy, and feed controllers (`cb8ccde`)
+- **server:** deepen media delivery, live gateway, detector deploy, telemetry, and triage (`8f00c41`)
+- **infer,db:** support staged detector activation and post-hoc review reconciliation (`11004b4`)
+- **config,vod,comms:** add longest-key stream routing, iso_bmff module, and log scrubbing (`c7520de`)
+- **vision,media:** unify fail-closed privacy mask policy and crop projection (`60fbd93`)
+- **config,server,vod:** isolate tapo talkback streams and repair 128x96 mse init headers (`1088a08`)
+
+### Security & Hardening
+- **server,media,web:** harden auth revocation, proxies, go2rtc loopback, vod remux, and runtime (`912b776`)
+- **server:** harden auth gate, oidc, ssrf, vod cache, and pipeline supervision (`414b4c4`)
+- **web:** harden config workbench, review triage, telemetry, and modular settings (`ea38a64`)
+
 ## [2.2.0] - 2026-11-10
 
 ### Features
