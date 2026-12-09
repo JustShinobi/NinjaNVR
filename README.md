@@ -4,7 +4,7 @@ NinjaNVR is a self-hosted network video recorder with a Rust backend and a React
 
 [![CI](https://github.com/JustShinobi/NinjaNVR/actions/workflows/ci.yml/badge.svg)](https://github.com/JustShinobi/NinjaNVR/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/JustShinobi/NinjaNVR?include_prereleases&filter=v*&label=release)](https://github.com/JustShinobi/NinjaNVR/releases)
-[![Windows Installer](https://img.shields.io/badge/Windows_x64-.exe_installer-0078D4?logo=windows)](https://github.com/JustShinobi/NinjaNVR/releases/download/desktop-v0.1.0/NinjaNVR-Console-0.1.0-windows-x64-setup.exe)
+[![Windows Installer](https://img.shields.io/badge/Windows_x64-.exe_installer-0078D4?logo=windows)](https://github.com/JustShinobi/NinjaNVR/releases/download/desktop-v0.1.1/NinjaNVR-Console-0.1.1-windows-x64-setup.exe)
 [![Container](https://img.shields.io/badge/ghcr.io-justshinobi%2Fninjanvr-blue?logo=docker)](https://github.com/JustShinobi/NinjaNVR/pkgs/container/ninjanvr)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 
@@ -56,8 +56,8 @@ Configuration and the SQLite database persist in `/config`; recordings persist i
 
 A native Windows x64 operator and multi-monitor video-wall console (`crates/ninjanvr-desktop`, built on Tauri v2) is versioned and released independently on the `desktop-v*` track:
 
-- **Direct download — Installer (NSIS `.exe`):** [`NinjaNVR-Console-0.1.0-windows-x64-setup.exe`](https://github.com/JustShinobi/NinjaNVR/releases/download/desktop-v0.1.0/NinjaNVR-Console-0.1.0-windows-x64-setup.exe)
-- **Direct download — Portable (`.exe`):** [`NinjaNVR-Console-0.1.0-windows-x64-portable.exe`](https://github.com/JustShinobi/NinjaNVR/releases/download/desktop-v0.1.0/NinjaNVR-Console-0.1.0-windows-x64-portable.exe)
+- **Direct download — Installer (NSIS `.exe`):** [`NinjaNVR-Console-0.1.1-windows-x64-setup.exe`](https://github.com/JustShinobi/NinjaNVR/releases/download/desktop-v0.1.1/NinjaNVR-Console-0.1.1-windows-x64-setup.exe)
+- **Direct download — Portable (`.exe`):** [`NinjaNVR-Console-0.1.1-windows-x64-portable.exe`](https://github.com/JustShinobi/NinjaNVR/releases/download/desktop-v0.1.1/NinjaNVR-Console-0.1.1-windows-x64-portable.exe)
 - **Versioned builds & SHA-256 checksums:** [Desktop Console releases (`desktop-v*`)](https://github.com/JustShinobi/NinjaNVR/releases?q=desktop-v)
 
 Supports multiple NinjaNVR server profiles, Windows DPAPI-encrypted credentials, SHA-256 TOFU certificate pinning for self-signed LAN servers, OIDC/SSO popup sign-in, multi-window video walls, 24/7 display-awake inhibition, and built-in self-updates verified against GitHub Release `SHA256SUMS.txt`.
