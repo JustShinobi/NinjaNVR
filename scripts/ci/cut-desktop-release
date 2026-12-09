@@ -27,7 +27,6 @@ DESKTOP_PATHS = [
     "crates/ninjanvr-desktop",
     "web",
     "scripts/desktop",
-    ".github/workflows/release-desktop.yml",
 ]
 
 
@@ -197,6 +196,23 @@ def update_desktop_manifests(next_version: str) -> list[str]:
         if lock_new != lock_txt:
             lock_p.write_text(lock_new, encoding="utf-8")
             changed.append("Cargo.lock")
+
+    readme_p = Path("README.md")
+    if readme_p.exists():
+        readme_txt = readme_p.read_text(encoding="utf-8")
+        readme_new = re.sub(
+            r"releases/download/desktop-v\d+\.\d+\.\d+/NinjaNVR-Console-\d+\.\d+\.\d+-windows-x64-(setup|portable)\.exe",
+            rf"releases/download/desktop-v{next_version}/NinjaNVR-Console-{next_version}-windows-x64-\1.exe",
+            readme_txt,
+        )
+        readme_new = re.sub(
+            r"`NinjaNVR-Console-\d+\.\d+\.\d+-windows-x64-(setup|portable)\.exe`",
+            rf"`NinjaNVR-Console-{next_version}-windows-x64-\1.exe`",
+            readme_new,
+        )
+        if readme_new != readme_txt:
+            readme_p.write_text(readme_new, encoding="utf-8")
+            changed.append("README.md")
 
     return changed
 

@@ -9,8 +9,6 @@ on:
       - 'crates/ninjanvr-desktop/**'
       - 'web/**'
       - 'scripts/desktop/**'
-      - 'scripts/ci/cut-desktop-release'
-      - '.github/workflows/release-desktop.yml'
   workflow_dispatch:
     inputs:
       channel:
@@ -237,7 +235,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p release release-latest
+          mkdir -p release
           PORTABLE="NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-portable.exe"
           SETUP="NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-setup.exe"
           SUMS="NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-SHA256SUMS.txt"
@@ -264,22 +262,11 @@ jobs:
           )
           cat "release/${SUMS}"
 
-          cp -f "release/${PORTABLE}" "release-latest/NinjaNVR-Console-windows-x64-portable.exe"
-          cp -f "release/${SETUP}" "release-latest/NinjaNVR-Console-windows-x64-setup.exe"
-          (
-            cd release-latest
-            sha256sum \
-              "NinjaNVR-Console-windows-x64-portable.exe" \
-              "NinjaNVR-Console-windows-x64-setup.exe" > "NinjaNVR-Console-windows-x64-SHA256SUMS.txt"
-          )
-
-      - name: Attach Windows artifacts & update rolling desktop-latest direct download
+      - name: Attach Windows artifacts to Desktop Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO_SLUG: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
           RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
-          IS_PRERELEASE: ${{ steps.resolve.outputs.prerelease }}
         run: |
           set -euo pipefail
           gh release upload "${RELEASE_TAG}" \
@@ -287,45 +274,4 @@ jobs:
             "release/NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-setup.exe" \
             "release/NinjaNVR-Console-${RELEASE_VERSION}-windows-x64-SHA256SUMS.txt" \
             --clobber
-
-          SHOULD_SYNC_LATEST="false"
-          if [ "${IS_PRERELEASE}" = "false" ]; then
-            HIGHEST_STABLE="$(
-              gh api --paginate "repos/${REPO_SLUG}/releases?per_page=100" \
-                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^desktop-v[0-9]+\\.[0-9]+\\.[0-9]+$"))' \
-                | sort -V \
-                | tail -n 1 || true
-            )"
-            if [ -z "${HIGHEST_STABLE}" ] || [ "${RELEASE_TAG}" = "${HIGHEST_STABLE}" ]; then
-              SHOULD_SYNC_LATEST="true"
-            fi
-          fi
-
-          if [ "${SHOULD_SYNC_LATEST}" = "true" ]; then
-            COMMIT_SHA="$(git rev-parse HEAD)"
-            LATEST_NOTES="Direct evergreen download channel currently pointing to [\`${RELEASE_TAG}\`](https://github.com/${REPO_SLUG}/releases/tag/${RELEASE_TAG})."
-            if gh release view "desktop-latest" >/dev/null 2>&1; then
-              gh api --method PATCH "repos/${REPO_SLUG}/git/refs/tags/desktop-latest" \
-                -f sha="${COMMIT_SHA}" \
-                -F force=true >/dev/null
-              gh release edit "desktop-latest" \
-                --title "NinjaNVR Desktop Console — Latest Windows x64" \
-                --notes "${LATEST_NOTES}" \
-                --latest=false
-              gh release upload "desktop-latest" \
-                "release-latest/NinjaNVR-Console-windows-x64-portable.exe" \
-                "release-latest/NinjaNVR-Console-windows-x64-setup.exe" \
-                "release-latest/NinjaNVR-Console-windows-x64-SHA256SUMS.txt" \
-                --clobber
-            else
-              gh release create "desktop-latest" \
-                "release-latest/NinjaNVR-Console-windows-x64-portable.exe" \
-                "release-latest/NinjaNVR-Console-windows-x64-setup.exe" \
-                "release-latest/NinjaNVR-Console-windows-x64-SHA256SUMS.txt" \
-                --target "${COMMIT_SHA}" \
-                --title "NinjaNVR Desktop Console — Latest Windows x64" \
-                --notes "${LATEST_NOTES}" \
-                --latest=false
-            fi
-          fi
 
