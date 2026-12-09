@@ -285,4 +285,35 @@ mod tests {
         assert!(!parsed.prevent_display_sleep);
         assert!(parsed.always_on_top);
     }
+
+    #[test]
+    fn tauri_nsis_manifest_wires_root_start_menu_shortcut_hooks() {
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let conf_raw = std::fs::read_to_string(crate_dir.join("tauri.conf.json")).unwrap();
+        let conf: serde_json::Value = serde_json::from_str(&conf_raw).unwrap();
+
+        let nsis = &conf["bundle"]["windows"]["nsis"];
+        assert_eq!(nsis["installMode"].as_str(), Some("currentUser"));
+        assert!(
+            nsis.get("startMenuFolder").is_none() || nsis["startMenuFolder"].is_null(),
+            "Start Menu shortcut should be created directly at Start Menu root without an extra wizard folder step"
+        );
+
+        let hooks_rel = nsis["installerHooks"]
+            .as_str()
+            .expect("bundle.windows.nsis.installerHooks must be configured");
+        let hooks_path = crate_dir.join(hooks_rel);
+        let hooks = std::fs::read_to_string(&hooks_path)
+            .unwrap_or_else(|e| panic!("missing NSIS hooks file {}: {e}", hooks_path.display()));
+
+        assert!(hooks.contains("!macro NSIS_HOOK_POSTINSTALL"));
+        assert!(hooks.contains("!macro NSIS_HOOK_POSTUNINSTALL"));
+        assert!(hooks.contains("CreateDirectory \"$SMPROGRAMS\""));
+        assert!(hooks.contains("\"$SMPROGRAMS\\${PRODUCTNAME}.lnk\""));
+        assert!(
+            hooks.contains("!insertmacro SetLnkAppUserModelId \"$SMPROGRAMS\\${PRODUCTNAME}.lnk\"")
+        );
+        assert!(hooks.contains("Shell32::SHChangeNotify"));
+        assert!(hooks.contains("$NoShortcutMode <> 1"));
+    }
 }
