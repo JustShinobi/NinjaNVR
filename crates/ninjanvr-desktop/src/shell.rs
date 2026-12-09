@@ -516,10 +516,11 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             tauri::async_runtime::block_on(gateway.set_shell_hooks(hooks.clone()));
 
             let always_on_top = gateway.always_on_top_atomic();
+            app.manage(gateway.clone());
             hooks.spawn_console_window("main", "NinjaNVR Console", always_on_top)?;
             let _ = setup_system_tray(&app_handle, hooks, quitting);
 
-            gateway.spawn_background_update_checker();
+            tauri::async_runtime::spawn(gateway.run_background_update_checker());
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let _ = tokio::task::spawn_blocking(move || {
@@ -528,7 +529,6 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 .await;
             });
 
-            app.manage(gateway);
             Ok(())
         })
         .on_window_event(move |window, event| {

@@ -439,30 +439,46 @@ impl GatewayState {
         let _ = self.trigger_update_check(None).await;
     }
 
-    pub fn spawn_background_update_checker(&self) {
-        let state = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            let _ = state.trigger_update_check(None).await;
-            let mut interval = tokio::time::interval(BACKGROUND_UPDATE_CHECK_INTERVAL);
+    pub async fn run_background_update_checker(self) {
+        self.run_background_update_checker_with_initial_delay(Duration::from_secs(4))
+            .await;
+    }
+
+    pub(crate) async fn run_background_update_checker_with_initial_delay(
+        self,
+        initial_delay: Duration,
+    ) {
+        tokio::time::sleep(initial_delay).await;
+        let _ = self.trigger_update_check(None).await;
+        let mut interval = tokio::time::interval(BACKGROUND_UPDATE_CHECK_INTERVAL);
+        interval.tick().await;
+        loop {
             interval.tick().await;
-            loop {
-                interval.tick().await;
-                let idle_enough = {
-                    let guard = state.inner.read().await;
-                    matches!(
-                        guard.update_phase,
-                        DesktopUpdatePhase::Idle
-                            | DesktopUpdatePhase::UpToDate
-                            | DesktopUpdatePhase::Available
-                            | DesktopUpdatePhase::Error
-                    )
-                };
-                if idle_enough {
-                    let _ = state.trigger_update_check(None).await;
-                }
+            let idle_enough = {
+                let guard = self.inner.read().await;
+                matches!(
+                    guard.update_phase,
+                    DesktopUpdatePhase::Idle
+                        | DesktopUpdatePhase::UpToDate
+                        | DesktopUpdatePhase::Available
+                        | DesktopUpdatePhase::Error
+                )
+            };
+            if idle_enough {
+                let _ = self.trigger_update_check(None).await;
             }
-        });
+        }
+    }
+
+    /// Spawns the periodic GitHub Releases update checker safely from either an active Tokio
+    /// runtime context or a synchronous OS/Win32 main thread (such as Tauri's `Builder::setup`).
+    pub fn spawn_background_update_checker(&self) {
+        let task = self.clone().run_background_update_checker();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            drop(handle.spawn(task));
+        } else {
+            drop(tauri::async_runtime::spawn(task));
+        }
     }
 
     pub async fn trigger_update_check(
@@ -1937,5 +1953,110 @@ mod tests {
         assert!(final_snapshot.update.available.is_none());
         assert_eq!(final_snapshot.update.phase, DesktopUpdatePhase::UpToDate);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn non_tokio_main_thread_startup_and_background_update_checker_do_not_panic() {
+        // Simulates the exact Win32 `tauri::Builder::setup` thread environment where NO Tokio
+        // runtime context guard is active on the calling OS thread (`Handle::try_current().is_err()`).
+        let join = std::thread::Builder::new()
+            .name("win32-setup-sim".to_string())
+            .spawn(|| {
+                assert!(
+                    tokio::runtime::Handle::try_current().is_err(),
+                    "test thread must not have an active Tokio runtime guard"
+                );
+
+                let nonce: u64 = rand::random();
+                let tmp_dir =
+                    std::env::temp_dir().join(format!("ninjanvr-non-tokio-boot-{nonce:016x}"));
+                std::fs::create_dir_all(&tmp_dir).unwrap();
+                std::fs::write(tmp_dir.join("index.html"), b"<html></html>").unwrap();
+                let exe_path = tmp_dir.join("ninjanvr-console.exe");
+                std::fs::write(&exe_path, b"MZ-portable").unwrap();
+
+                // Pre-populate an active server profile so `GatewayState::new` also exercises
+                // `build_active_pool` (`reqwest::Client::builder().build()` + `rustls`) outside Tokio.
+                let config_path = tmp_dir.join("desktop-config.json");
+                let mut initial_cfg = DesktopConfig::default();
+                initial_cfg.upsert_profile(
+                    ServerProfile {
+                        id: "nvr-main".to_string(),
+                        name: "Main NVR".to_string(),
+                        url: "https://127.0.0.1:8971".to_string(),
+                        trusted_tls_sha256: None,
+                    },
+                    true,
+                );
+                initial_cfg.save_atomic(&config_path).unwrap();
+
+                let gh_addr = tauri::async_runtime::block_on(async {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let app = Router::new().route(
+                        "/releases",
+                        get(|| async { axum::Json(serde_json::json!([])) }),
+                    );
+                    tokio::spawn(async move {
+                        let _ = axum::serve(listener, app).await;
+                    });
+                    addr
+                });
+
+                let state = GatewayState::new(
+                    config_path,
+                    tmp_dir.join("credentials.vault"),
+                    Arc::new(DiskAssetProvider::new(tmp_dir.clone())),
+                )
+                .unwrap()
+                .with_updater_endpoint(UpdaterEndpointConfig {
+                    releases_api_url: format!("http://{gh_addr}/releases"),
+                    executable_path: exe_path,
+                    temp_dir: tmp_dir.join("updates"),
+                    allow_loopback_http: true,
+                    require_pe_mz_header: true,
+                });
+
+                let gw_addr = tauri::async_runtime::block_on(async {
+                    state.set_app_version("0.1.1".to_string()).await;
+                    start_loopback_gateway(state.clone()).await
+                })
+                .unwrap();
+                assert!(gw_addr.port() > 0);
+
+                // Still outside any Tokio runtime guard on this OS thread: must not panic!
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                state.spawn_background_update_checker();
+
+                let state_fast = state.clone();
+                let checker_handle = tauri::async_runtime::spawn(
+                    state_fast.run_background_update_checker_with_initial_delay(
+                        Duration::from_millis(15),
+                    ),
+                );
+
+                // Verify the background checker actually executed on `tauri::async_runtime`.
+                let mut checked = false;
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    let phase = tauri::async_runtime::block_on(async {
+                        state.inner.read().await.update_phase
+                    });
+                    if phase == DesktopUpdatePhase::UpToDate {
+                        checked = true;
+                        break;
+                    }
+                }
+                checker_handle.abort();
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                assert!(
+                    checked,
+                    "background update checker should reach UpToDate on tauri::async_runtime"
+                );
+            })
+            .unwrap();
+
+        join.join()
+            .expect("startup sequence on non-Tokio main thread panicked");
     }
 }
