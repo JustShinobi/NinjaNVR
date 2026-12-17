@@ -2981,7 +2981,7 @@ pub async fn api_auth_oidc_login(
     let disc_opt = if let Some(doc) = cached_disc {
         Some(doc)
     } else {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::ensure_rustls_crypto_provider();
         if let Ok(client) = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(3))
             .redirect(reqwest::redirect::Policy::none())
@@ -3208,7 +3208,7 @@ pub async fn api_auth_oidc_callback(
     let mut token_endpoint = format!("{issuer}/oauth/v2/token");
     let mut userinfo_endpoint = format!("{issuer}/oidc/v1/userinfo");
     let mut jwks_endpoint: Option<String> = None;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::ensure_rustls_crypto_provider();
     if let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
