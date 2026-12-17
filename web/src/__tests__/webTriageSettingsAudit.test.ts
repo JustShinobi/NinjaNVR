@@ -481,14 +481,65 @@ describe("Web Triage, Config Workbench Guard, Honest Telemetry & Settings Decomp
     expect(zsHtml).toContain("Areas and lines");
 
     // 6. FloorplanStudioCanvas localizes labels in both English and Portuguese modes and uses var(--signal-accent-text)
-    const winRef = (
-      globalThis as unknown as {
-        window?: { localStorage?: { getItem(k: string): string | null; setItem(k: string, v: string): void; removeItem(k: string): void } };
+    type MinimalLocalStorage = {
+      getItem(k: string): string | null;
+      setItem(k: string, v: string): void;
+      removeItem(k: string): void;
+    };
+    type MinimalWindowHost = {
+      window?: { localStorage?: MinimalLocalStorage };
+    };
+    const globalHost = globalThis as unknown as MinimalWindowHost;
+    const hadOwnWindow = Object.prototype.hasOwnProperty.call(globalThis, "window");
+    const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const prevWin = globalHost.window;
+
+    let existingStorage: MinimalLocalStorage | undefined;
+    if (prevWin !== undefined) {
+      try {
+        const candidate = prevWin.localStorage;
+        if (
+          candidate &&
+          typeof candidate.getItem === "function" &&
+          typeof candidate.setItem === "function" &&
+          typeof candidate.removeItem === "function"
+        ) {
+          existingStorage = candidate;
+        }
+      } catch {
+        existingStorage = undefined;
       }
-    ).window;
-    const prevSavedLocale = winRef?.localStorage?.getItem("ninjanvr_locale") ?? null;
+    }
+
+    const hadOwnLocalStorage =
+      prevWin !== undefined && Object.prototype.hasOwnProperty.call(prevWin, "localStorage");
+    const prevLocalStorageDesc =
+      prevWin !== undefined ? Object.getOwnPropertyDescriptor(prevWin, "localStorage") : undefined;
+    const prevSavedLocale = existingStorage ? existingStorage.getItem("ninjanvr_locale") : null;
+
+    const memStore = new Map<string, string>();
+    const activeStorage: MinimalLocalStorage = existingStorage ?? {
+      getItem: (k: string) => memStore.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        memStore.set(k, v);
+      },
+      removeItem: (k: string) => {
+        memStore.delete(k);
+      },
+    };
+
     try {
-      winRef?.localStorage?.setItem("ninjanvr_locale", "en");
+      if (prevWin === undefined) {
+        globalHost.window = { localStorage: activeStorage };
+      } else if (!existingStorage) {
+        Object.defineProperty(prevWin, "localStorage", {
+          value: activeStorage,
+          configurable: true,
+          writable: true,
+        });
+      }
+
+      activeStorage.setItem("ninjanvr_locale", "en");
       const fpHtmlEn = renderToStaticMarkup(
         React.createElement(
           I18nProvider,
@@ -516,7 +567,7 @@ describe("Web Triage, Config Workbench Guard, Honest Telemetry & Settings Decomp
       expect(fpHtmlEn).not.toContain("MEDIDAS EM METROS");
       expect(fpHtmlEn).toContain("var(--signal-accent-text)");
 
-      winRef?.localStorage?.setItem("ninjanvr_locale", "pt");
+      activeStorage.setItem("ninjanvr_locale", "pt");
       const fpHtmlPt = renderToStaticMarkup(
         React.createElement(
           I18nProvider,
@@ -542,10 +593,22 @@ describe("Web Triage, Config Workbench Guard, Honest Telemetry & Settings Decomp
       expect(fpHtmlPt).toContain("Alcance (m)");
       expect(fpHtmlPt).toContain("ROOMS (0) // MEDIDAS EM METROS");
     } finally {
-      if (prevSavedLocale === null) {
-        winRef?.localStorage?.removeItem("ninjanvr_locale");
+      if (prevWin === undefined) {
+        if (!hadOwnWindow) {
+          delete globalHost.window;
+        } else if (prevWindowDesc) {
+          Object.defineProperty(globalThis, "window", prevWindowDesc);
+        }
+      } else if (!existingStorage) {
+        if (!hadOwnLocalStorage) {
+          delete prevWin.localStorage;
+        } else if (prevLocalStorageDesc) {
+          Object.defineProperty(prevWin, "localStorage", prevLocalStorageDesc);
+        }
+      } else if (prevSavedLocale === null) {
+        existingStorage.removeItem("ninjanvr_locale");
       } else {
-        winRef?.localStorage?.setItem("ninjanvr_locale", prevSavedLocale);
+        existingStorage.setItem("ninjanvr_locale", prevSavedLocale);
       }
     }
 
