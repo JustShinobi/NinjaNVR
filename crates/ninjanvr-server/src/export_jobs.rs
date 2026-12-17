@@ -267,10 +267,8 @@ impl ExportJobManager {
     ) -> Option<ExportJobSnapshot> {
         let mut guard = self.jobs.write().ok()?;
         let entry = guard.get_mut(id)?;
-        if entry.cancel_flag.load(Ordering::SeqCst)
-            || entry.snapshot.status == ExportJobStatus::Cancelled
-        {
-            entry.snapshot.status = ExportJobStatus::Cancelled;
+        // Timeouts also set the stop flag. Only cancel() records a user cancellation.
+        if entry.snapshot.status == ExportJobStatus::Cancelled {
             entry.snapshot.error = None;
             entry.snapshot.updated_at = now_sec;
             return Some(entry.snapshot.clone());
@@ -464,6 +462,40 @@ impl HistoricalFrameCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_timeout_is_reported_as_failure_unless_user_cancelled() {
+        let mgr = ExportJobManager::default();
+        for id in ["timed_out", "cancelled"] {
+            let (_, stop_remux) = mgr.register_queued(
+                id.to_string(),
+                "front_door".to_string(),
+                format!("Export {id}"),
+                1000.0,
+                1060.0,
+                true,
+                2000.0,
+            );
+            mgr.mark_running(id, 2001.0).unwrap();
+            if id == "cancelled" {
+                mgr.cancel(id, 2002.0).unwrap();
+            }
+            stop_remux.store(true, Ordering::SeqCst);
+        }
+
+        let message = "Export timed out while remuxing MP4 segments";
+        let failed = mgr
+            .mark_failed("timed_out", message.to_string(), 2003.0)
+            .unwrap();
+        assert_eq!(failed.status, ExportJobStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some(message));
+
+        let cancelled = mgr
+            .mark_failed("cancelled", message.to_string(), 2003.0)
+            .unwrap();
+        assert_eq!(cancelled.status, ExportJobStatus::Cancelled);
+        assert_eq!(cancelled.error, None);
+    }
 
     #[test]
     fn export_job_manager_tracks_lifecycle_cancellation_scoping_and_pruning() {
