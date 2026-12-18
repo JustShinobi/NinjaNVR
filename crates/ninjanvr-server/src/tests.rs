@@ -19825,3 +19825,83 @@ cameras:
     );
     assert!(!state.config.read().await.auth.reset_admin_password);
 }
+
+#[tokio::test]
+async fn aws_lc_rs_provider_installs_idempotently_and_negotiates_pq_hybrid_tls_handshake() {
+    use rustls::pki_types::pem::PemObject;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    ensure_rustls_crypto_provider();
+    ensure_rustls_crypto_provider();
+    let installed = rustls::crypto::CryptoProvider::get_default()
+        .expect("process-default aws-lc-rs CryptoProvider must be installed");
+    assert!(
+        installed
+            .kx_groups
+            .iter()
+            .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768),
+        "installed provider must expose X25519MLKEM768 hybrid post-quantum key exchange"
+    );
+
+    let provider = default_rustls_crypto_provider();
+    assert_eq!(
+        provider.kx_groups.first().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+    assert!(
+        reqwest::Client::builder().no_proxy().build().is_ok(),
+        "reqwest (rustls-no-provider) must build cleanly after ensure_rustls_crypto_provider"
+    );
+
+    let (cert_pem, key_pem) =
+        generate_self_signed_tls_pem_pair(&["nvr.example.com".to_string()]).unwrap();
+    let server_cfg =
+        build_server_config_from_pem_bytes(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+    assert_eq!(
+        server_cfg.alpn_protocols,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_cfg.alpn_protocols = vec![b"h2".to_vec()];
+
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+
+    let server_task = tokio::spawn(async move {
+        let mut tls = acceptor.accept(server_io).await.unwrap();
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        tls.write_all(b"pong").await.unwrap();
+        tls.flush().await.unwrap();
+        let (_, conn) = tls.get_ref();
+        (
+            conn.protocol_version(),
+            conn.alpn_protocol().map(<[u8]>::to_vec),
+            conn.negotiated_key_exchange_group().map(|g| g.name()),
+        )
+    });
+
+    let server_name = rustls::pki_types::ServerName::try_from("nvr.example.com").unwrap();
+    let mut client_tls = connector.connect(server_name, client_io).await.unwrap();
+    client_tls.write_all(b"ping").await.unwrap();
+    client_tls.flush().await.unwrap();
+    let mut reply = [0u8; 4];
+    client_tls.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"pong");
+
+    let (version, alpn, kx_group) = server_task.await.unwrap();
+    assert_eq!(version, Some(rustls::ProtocolVersion::TLSv1_3));
+    assert_eq!(alpn.as_deref(), Some(b"h2".as_slice()));
+    assert_eq!(kx_group, Some(rustls::NamedGroup::X25519MLKEM768));
+}

@@ -986,7 +986,7 @@ mod tests {
 
     #[tokio::test]
     async fn go2rtc_upstream_rejects_truncated_and_malformed_response_bodies() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::ensure_rustls_crypto_provider();
         let upstream =
             ReqwestGo2RtcUpstream::new(reqwest::Client::builder().no_proxy().build().unwrap());
         let responses: &[&[u8]] = &[
@@ -1015,7 +1015,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_upstream_reader_accepts_complete_bodies_and_enforces_size_limits() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::ensure_rustls_crypto_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(5))

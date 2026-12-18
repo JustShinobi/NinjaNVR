@@ -12611,6 +12611,26 @@ pub(crate) fn resolve_recording_disk_path(media_dir: &Path, db_path: &str) -> Pa
     media_lifecycle::resolve_recording_disk_path(media_dir, db_path)
 }
 
+/// Returns an explicit `aws-lc-rs` [`rustls::crypto::CryptoProvider`] handle for
+/// `builder_with_provider` TLS configuration builders (enabling hybrid post-quantum key
+/// exchange such as `X25519MLKEM768` without relying on global mutable process state).
+pub fn default_rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Idempotently installs the `aws-lc-rs` [`rustls::crypto::CryptoProvider`] as the process-wide
+/// default so `reqwest` (`rustls-no-provider`) and `rumqttc` (`use-rustls-no-provider`) never
+/// panic when constructing TLS clients in runtime entry points or isolated unit tests.
+pub fn ensure_rustls_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none()
+        && rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .is_err()
+    {
+        tracing::trace!("rustls process-default CryptoProvider initialized concurrently");
+    }
+}
+
 pub fn generate_self_signed_tls_config() -> Result<Arc<rustls::ServerConfig>> {
     generate_self_signed_tls_config_with_sans(&[])
 }
@@ -12620,7 +12640,7 @@ fn build_server_config_from_pem_bytes(
     key_pem: &[u8],
 ) -> Result<Arc<rustls::ServerConfig>> {
     use rustls::pki_types::pem::PemObject;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ensure_rustls_crypto_provider();
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem)
             .collect::<std::result::Result<Vec<_>, _>>()
@@ -12630,10 +12650,13 @@ fn build_server_config_from_pem_bytes(
     }
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem)
         .context("failed to parse TLS private key PEM")?;
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("invalid TLS certificate/private-key pair")?;
+    let mut server_config =
+        rustls::ServerConfig::builder_with_provider(default_rustls_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .context("failed to configure TLS protocol versions")?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .context("invalid TLS certificate/private-key pair")?;
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(server_config))
 }
@@ -13076,7 +13099,7 @@ pub async fn new_app_state(
     media_dir: PathBuf,
     spawn_go2rtc: bool,
 ) -> Result<AppState> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ensure_rustls_crypto_provider();
     let mut cfg = NinjaConfig::load(config_path)?;
     let config_dir = config_path.parent().unwrap_or_else(|| Path::new("/config"));
     restore_persistent_clips_mirrors(&media_dir, config_dir);
@@ -13445,7 +13468,7 @@ pub async fn new_app_state(
         pipeline.shutdown().await;
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ensure_rustls_crypto_provider();
     let http_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())

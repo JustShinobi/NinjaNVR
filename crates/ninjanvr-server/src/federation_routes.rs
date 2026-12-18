@@ -193,7 +193,7 @@ async fn build_verified_federation_client(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::ensure_rustls_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .timeout(timeout_dur)
         .redirect(reqwest::redirect::Policy::none());
@@ -789,7 +789,7 @@ async fn build_verified_camera_webui_client(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::ensure_rustls_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .timeout(timeout_dur)
         .redirect(reqwest::redirect::Policy::none());
