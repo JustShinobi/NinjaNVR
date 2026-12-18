@@ -153,15 +153,18 @@ impl MseGopCache {
             }
             return (true, Some(MseLivePacket::Fragment { seq, bytes }));
         }
-        // Delta (P/B or audio) fragment: append if we already have an IDR keyframe anchor in gop_fragments
-        // and adding this fragment stays within MAX_GOP_FRAGMENTS and MAX_GOP_BYTES.
-        if !self.gop_fragments.is_empty()
-            && self.gop_fragments.len() < MAX_GOP_FRAGMENTS
-            && self.gop_bytes.saturating_add(bytes.len()) <= MAX_GOP_BYTES
-        {
-            self.gop_bytes += bytes.len();
-            self.gop_fragments.push_back(bytes.clone());
-            self.updated_at = Instant::now();
+        if !self.gop_fragments.is_empty() {
+            let next_gop_bytes = self.gop_bytes.saturating_add(bytes.len());
+            if self.gop_fragments.len() >= MAX_GOP_FRAGMENTS || next_gop_bytes > MAX_GOP_BYTES {
+                // A burst with missing fragments cannot seed a new subscriber. Keep
+                // broadcasting live packets and rebuild the burst at the next keyframe.
+                self.gop_fragments.clear();
+                self.gop_bytes = 0;
+            } else {
+                self.gop_bytes = next_gop_bytes;
+                self.gop_fragments.push_back(bytes.clone());
+                self.updated_at = Instant::now();
+            }
         }
         (false, Some(MseLivePacket::Fragment { seq, bytes }))
     }
@@ -1130,6 +1133,50 @@ mod tests {
         cache.ingest_binary(huge_delta);
         assert_eq!(cache.gop_fragments.len(), 2);
         assert!(cache.gop_bytes <= MAX_GOP_BYTES);
+    }
+
+    #[test]
+    fn mse_gop_cache_waits_for_next_keyframe_after_exceeding_either_limit() {
+        let small_delta = build_test_fragment(false, &[0x12; 32]);
+        let large_delta = build_test_fragment(false, &vec![0x34; MAX_GOP_BYTES / 2]);
+        let keyframe = build_test_fragment(true, &[0x11; 64]);
+        let init = build_test_init_segment();
+
+        for (delta, cached_deltas) in [
+            (small_delta.clone(), MAX_GOP_FRAGMENTS - 1),
+            (large_delta, 1),
+        ] {
+            let mut cache = MseGopCache::new();
+            assert!(cache.ingest_text(r#"{"type":"mse","value":"avc1.640029"}"#));
+            cache.ingest_binary(init.clone());
+            assert!(cache.ingest_binary(keyframe.clone()));
+            for _ in 0..cached_deltas {
+                assert!(!cache.ingest_binary(delta.clone()));
+            }
+            assert!(cache.has_ready_burst());
+            assert!(cache.snapshot_fresh_burst(MAX_GOP_CACHE_AGE).is_some());
+
+            let (is_sync, packet) = cache.ingest_binary_with_seq(delta.clone());
+            assert!(!is_sync);
+            assert!(
+                matches!(packet, Some(MseLivePacket::Fragment { bytes, .. }) if bytes == delta)
+            );
+            assert!(!cache.has_ready_burst());
+            assert!(cache.snapshot_fresh_burst(MAX_GOP_CACHE_AGE).is_none());
+            assert_eq!(cache.gop_bytes, 0);
+
+            cache.ingest_binary(small_delta.clone());
+            assert!(!cache.has_ready_burst());
+
+            assert!(cache.ingest_binary(keyframe.clone()));
+            let burst = cache.snapshot_fresh_burst(MAX_GOP_CACHE_AGE).unwrap();
+            assert_eq!(burst.init_segment, init);
+            assert_eq!(
+                burst.gop_fragments.as_slice(),
+                std::slice::from_ref(&keyframe)
+            );
+            assert_eq!(burst.last_seq, cached_deltas as u64 + 4);
+        }
     }
 
     #[tokio::test]
