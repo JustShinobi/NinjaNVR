@@ -444,7 +444,7 @@ pub fn build_media_playlist_with_optional_resolutions(
     ];
 
     let mut prev_end: Option<f64> = None;
-    let mut prev_res: Option<(u32, u32)> = None;
+    let mut map_resolution = resolutions.first().copied().flatten();
     let mut prev_rate: Option<f64> = None;
     for (idx, seg) in segments.iter().enumerate() {
         let cur_res = resolutions.get(idx).copied().flatten();
@@ -461,23 +461,19 @@ pub fn build_media_playlist_with_optional_resolutions(
         let cur_rate = safe_size / dur;
 
         let time_gap = prev_end.is_some_and(|pe| (seg.start_time - pe).abs() > 1.5);
-        let res_changed = match (prev_res, cur_res) {
-            (Some(pr), Some(cr)) => pr != cr,
-            _ => false,
-        };
-        let tier_switched = match (prev_res, cur_res, prev_rate) {
-            (Some(pr_res), Some(cr_res), _) if pr_res == cr_res => false,
-            (_, _, Some(pr)) if pr > 0.001 && cur_rate > 0.001 => {
-                (cur_rate / pr) > 3.2 || (pr / cur_rate) > 3.2
-            }
-            _ => false,
-        };
+        let tier_switched = (map_resolution.is_none() || cur_res.is_none())
+            && prev_rate.is_some_and(|pr| {
+                pr > 0.001 && cur_rate > 0.001 && ((cur_rate / pr) > 3.2 || (pr / cur_rate) > 3.2)
+            });
+        let update_map = (cur_res.is_some() && cur_res != map_resolution) || tier_switched;
 
-        if time_gap || res_changed || tier_switched {
+        if time_gap || update_map {
             lines.push("#EXT-X-DISCONTINUITY".to_string());
-            if res_changed || tier_switched {
-                lines.push(format!("#EXT-X-MAP:URI=\"init-v1-a1.mp4?seg={}\"", idx + 1));
-            }
+        }
+        if update_map {
+            lines.push(format!("#EXT-X-MAP:URI=\"init-v1-a1.mp4?seg={}\"", idx + 1));
+            // The new init segment may have an unknown resolution even if a prior one was known.
+            map_resolution = cur_res;
         }
         lines.push(format!(
             "#EXT-X-PROGRAM-DATE-TIME:{}",
@@ -486,9 +482,6 @@ pub fn build_media_playlist_with_optional_resolutions(
         lines.push(format!("#EXTINF:{dur:.3},"));
         lines.push(format!("seg-{}-v1-a1.m4s", idx + 1));
         prev_end = Some(seg.end_time);
-        if cur_res.is_some() {
-            prev_res = cur_res;
-        }
         prev_rate = Some(cur_rate);
     }
 
@@ -1478,6 +1471,50 @@ mod tests {
         let m3u8 = build_media_playlist_with_resolutions(&segs, Some(&resolutions)).unwrap();
         assert!(m3u8.contains("#EXT-X-DISCONTINUITY"));
         assert!(m3u8.contains("#EXT-X-MAP:URI=\"init-v1-a1.mp4?seg=2\""));
+    }
+
+    #[test]
+    fn refreshes_init_map_when_resolution_returns_after_unprobed_tier_switch() {
+        let segments: Vec<_> = [1.0, 5.0, 5.0, 5.0]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, segment_size)| {
+                let start_time = 100.0 + idx as f64 * 10.0;
+                RecordingRow {
+                    id: idx.to_string(),
+                    camera: "cam".to_string(),
+                    path: format!("/{idx}.mp4"),
+                    start_time,
+                    end_time: start_time + 10.0,
+                    duration: 10.0,
+                    motion: 0,
+                    objects: 0,
+                    dbfs: 0,
+                    segment_size,
+                    regions: 0,
+                    motion_heatmap: None,
+                }
+            })
+            .collect();
+        let resolution = Some((640, 360));
+        let resolutions = [resolution, None, resolution, resolution];
+
+        let playlist =
+            build_media_playlist_with_optional_resolutions(&segments, &resolutions).unwrap();
+        let maps_and_discontinuities: Vec<_> = playlist
+            .lines()
+            .filter(|line| line.starts_with("#EXT-X-MAP:") || *line == "#EXT-X-DISCONTINUITY")
+            .collect();
+        assert_eq!(
+            maps_and_discontinuities,
+            [
+                "#EXT-X-MAP:URI=\"init-v1-a1.mp4\"",
+                "#EXT-X-DISCONTINUITY",
+                "#EXT-X-MAP:URI=\"init-v1-a1.mp4?seg=2\"",
+                "#EXT-X-DISCONTINUITY",
+                "#EXT-X-MAP:URI=\"init-v1-a1.mp4?seg=3\"",
+            ]
+        );
     }
 
     #[test]
