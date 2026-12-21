@@ -1296,6 +1296,56 @@ async fn router_handles_storage_degradation_and_prometheus_metrics() {
 }
 
 #[tokio::test]
+async fn mcp_camera_status_responds_while_event_database_is_busy() {
+    let ctx = setup_test_app().await;
+    let mut state = ctx.state.clone();
+    // An in-memory database has a single connection, shared by reads and writes.
+    state.db = NinjaDatabase::open(":memory:").unwrap();
+    let db = state.db.clone();
+    let app = build_router(state);
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let hold_connection = tokio::task::spawn_blocking(move || {
+        db.with_read_conn(|_| {
+            locked_tx.send(()).unwrap();
+            release_rx.blocking_recv().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    });
+    locked_rx.await.unwrap();
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "get_camera_status" },
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), app.oneshot(request)).await;
+
+    release_tx.send(()).unwrap();
+    hold_connection.await.unwrap();
+    let response = response
+        .expect("camera status waited for the event database")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 16_384).await.unwrap();
+    let message: Value = serde_json::from_slice(&body).unwrap();
+    let status = &message["result"]["structuredContent"];
+    assert!(status["service"]["version"].is_string());
+    assert!(status["cameras"]["front_door"].is_object());
+    assert!(status.get("digest").is_none());
+}
+
+#[tokio::test]
 async fn router_serves_ai_context_mcp_and_debug_reprocess() {
     let ctx = setup_test_app().await;
     let app = &ctx.app;

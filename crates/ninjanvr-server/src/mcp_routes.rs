@@ -30,21 +30,10 @@ pub struct AiContextQueryParams {
     pub before: Option<f64>,
 }
 
-pub(crate) async fn build_ai_context_digest(
+async fn build_camera_health(
     state: &AppState,
-    hours: f64,
-    after_opt: Option<f64>,
-    before_opt: Option<f64>,
     allowed_cameras: Option<&[String]>,
-) -> Value {
-    let now = unix_now() as f64;
-    let before = before_opt.filter(|v| v.is_finite()).unwrap_or(now + 5.0);
-    let safe_hours = if hours.is_finite() { hours } else { 24.0 };
-    let clamped_hours = safe_hours.clamp(0.1, 720.0);
-    let after = after_opt
-        .filter(|v| v.is_finite())
-        .unwrap_or(before - clamped_hours * 3600.0);
-
+) -> serde_json::Map<String, Value> {
     let cfg = state.config.read().await;
     let metrics_map = state.camera_metrics.read().await;
     let mut cameras_health = serde_json::Map::new();
@@ -71,8 +60,33 @@ pub(crate) async fn build_ai_context_digest(
             }),
         );
     }
-    drop(metrics_map);
-    drop(cfg);
+    cameras_health
+}
+
+fn build_service_health(state: &AppState) -> Value {
+    json!({
+        "version": NINJANVR_VERSION,
+        "active_profile": state.comms.get_active_profile(),
+        "storage_degraded": state.storage_degraded.load(std::sync::atomic::Ordering::Relaxed)
+    })
+}
+
+pub(crate) async fn build_ai_context_digest(
+    state: &AppState,
+    hours: f64,
+    after_opt: Option<f64>,
+    before_opt: Option<f64>,
+    allowed_cameras: Option<&[String]>,
+) -> Value {
+    let now = unix_now() as f64;
+    let before = before_opt.filter(|v| v.is_finite()).unwrap_or(now + 5.0);
+    let safe_hours = if hours.is_finite() { hours } else { 24.0 };
+    let clamped_hours = safe_hours.clamp(0.1, 720.0);
+    let after = after_opt
+        .filter(|v| v.is_finite())
+        .unwrap_or(before - clamped_hours * 3600.0);
+
+    let cameras_health = build_camera_health(state, allowed_cameras).await;
 
     let db_allowed_owned: Option<Vec<String>> = match allowed_cameras {
         Some(list) if list.iter().any(|a| a == "*") => None,
@@ -89,11 +103,7 @@ pub(crate) async fn build_ai_context_digest(
     .unwrap_or_else(|_| json!({}));
 
     json!({
-        "service": {
-            "version": NINJANVR_VERSION,
-            "active_profile": state.comms.get_active_profile(),
-            "storage_degraded": state.storage_degraded.load(std::sync::atomic::Ordering::Relaxed)
-        },
+        "service": build_service_health(state),
         "cameras": cameras_health,
         "digest": db_digest
     })
@@ -484,11 +494,10 @@ pub async fn api_mcp_handler(
                     .into_response()
                 }
                 "get_camera_status" | "get_camera_health" => {
-                    let digest =
-                        build_ai_context_digest(&state, 1.0, None, None, allowed.as_deref()).await;
+                    let cameras_health = build_camera_health(&state, allowed.as_deref()).await;
                     let health = json!({
-                        "service": digest["service"],
-                        "cameras": digest["cameras"]
+                        "service": build_service_health(&state),
+                        "cameras": cameras_health
                     });
                     Json(json!({
                         "jsonrpc": "2.0",
