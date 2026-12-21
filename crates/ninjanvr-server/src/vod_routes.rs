@@ -67,7 +67,7 @@ pub struct ResolvedVodSegment {
 type VodCacheMap = HashMap<VodWindowCacheKey, (Instant, u64, Arc<Vec<ResolvedVodSegment>>)>;
 
 /// Bounded `O(1)` TTL cache for resolved HLS VOD windows (`(camera, start, end)` -> segments),
-/// automatically invalidated whenever `NinjaDatabase::recordings_mutation_seq()` advances.
+/// automatically invalidated whenever `NinjaDatabase::recordings_vod_invalidation_seq()` advances.
 #[derive(Clone, Debug)]
 pub struct VodWindowCache {
     entries: Arc<std::sync::RwLock<VodCacheMap>>,
@@ -121,10 +121,28 @@ impl VodWindowCache {
         mutation_seq: u64,
         segments: Arc<Vec<ResolvedVodSegment>>,
     ) {
+        self.insert_with_mutation_seq_if(key, mutation_seq, segments, || true);
+    }
+
+    fn insert_with_mutation_seq_if(
+        &self,
+        key: VodWindowCacheKey,
+        mutation_seq: u64,
+        segments: Arc<Vec<ResolvedVodSegment>>,
+        is_current: impl FnOnce() -> bool,
+    ) -> bool {
         let now = Instant::now();
         let Ok(mut guard) = self.entries.write() else {
-            return;
+            return false;
         };
+        if !is_current() {
+            return false;
+        }
+        if let Some((_, existing_seq, _)) = guard.get(&key)
+            && *existing_seq > mutation_seq
+        {
+            return false;
+        }
         if !guard.contains_key(&key) && guard.len() >= MAX_VOD_CACHE_ENTRIES {
             guard.retain(|_, (at, _, _)| now.duration_since(*at) <= VOD_CACHE_TTL);
             while guard.len() >= MAX_VOD_CACHE_ENTRIES {
@@ -140,6 +158,7 @@ impl VodWindowCache {
             }
         }
         guard.insert(key, (now, mutation_seq, segments));
+        true
     }
 
     pub fn invalidate_camera(&self, camera: &str) {
@@ -338,6 +357,21 @@ pub(crate) fn existing_recordings_for_vod(
         .collect()
 }
 
+fn cache_vod_window_if_current(
+    cache: &VodWindowCache,
+    db: &ninjanvr_db::NinjaDatabase,
+    key: VodWindowCacheKey,
+    pre_seq: u64,
+    segments: Arc<Vec<ResolvedVodSegment>>,
+) -> bool {
+    if segments.is_empty() || db.recordings_vod_invalidation_seq() != pre_seq {
+        return false;
+    }
+    cache.insert_with_mutation_seq_if(key, pre_seq, segments, || {
+        db.recordings_vod_invalidation_seq() == pre_seq
+    })
+}
+
 async fn get_or_resolve_vod_window(
     state: &AppState,
     cold_dir_opt: Option<PathBuf>,
@@ -346,8 +380,8 @@ async fn get_or_resolve_vod_window(
     end: f64,
 ) -> Option<Arc<Vec<ResolvedVodSegment>>> {
     let key = VodWindowCacheKey::new(camera, start, end, cold_dir_opt.as_deref());
-    let cur_seq = state.db.recordings_vod_invalidation_seq();
-    if let Some(cached) = state.vod_cache.get_for_mutation_seq(&key, Some(cur_seq)) {
+    let pre_seq = state.db.recordings_vod_invalidation_seq();
+    if let Some(cached) = state.vod_cache.get_for_mutation_seq(&key, Some(pre_seq)) {
         return Some(cached);
     }
     let state_for_vod = state.clone();
@@ -364,12 +398,13 @@ async fn get_or_resolve_vod_window(
     .await
     .ok()?;
     let arc_segs = Arc::new(resolved);
-    if !arc_segs.is_empty() {
-        let post_seq = state.db.recordings_vod_invalidation_seq();
-        state
-            .vod_cache
-            .insert_with_mutation_seq(key, post_seq, Arc::clone(&arc_segs));
-    }
+    cache_vod_window_if_current(
+        &state.vod_cache,
+        &state.db,
+        key,
+        pre_seq,
+        Arc::clone(&arc_segs),
+    );
     Some(arc_segs)
 }
 
@@ -461,6 +496,7 @@ pub async fn vod_index_m3u8(
     let state_for_vod = state.clone();
     let cam_for_vod = camera.clone();
     let cache_key = VodWindowCacheKey::new(&camera, start, end, cold_dir_opt.as_deref());
+    let pre_seq = state.db.recordings_vod_invalidation_seq();
     let Ok((segs_arc, resolutions)) = tokio::task::spawn_blocking(move || {
         let resolved = resolve_vod_segments_uncached(
             &state_for_vod,
@@ -531,10 +567,13 @@ pub async fn vod_index_m3u8(
     if segs_arc.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let inv_seq = state.db.recordings_vod_invalidation_seq();
-    state
-        .vod_cache
-        .insert_with_mutation_seq(cache_key, inv_seq, Arc::clone(&segs_arc));
+    cache_vod_window_if_current(
+        &state.vod_cache,
+        &state.db,
+        cache_key,
+        pre_seq,
+        Arc::clone(&segs_arc),
+    );
     let recs: Vec<RecordingRow> = segs_arc.iter().map(|s| s.recording.clone()).collect();
     match ninjanvr_vod::build_media_playlist_with_optional_resolutions(&recs, &resolutions) {
         Ok(m3u8) => (
@@ -699,5 +738,103 @@ pub async fn vod_segment_m4s(
             StatusCode::NOT_FOUND.into_response()
         }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_segment(id: &str) -> Arc<Vec<ResolvedVodSegment>> {
+        Arc::new(vec![ResolvedVodSegment {
+            recording: RecordingRow {
+                id: id.to_string(),
+                camera: "front_door".to_string(),
+                path: format!("/media/ninjanvr/recordings/front_door/{id}.mp4"),
+                start_time: 1000.0,
+                end_time: 1010.0,
+                duration: 10.0,
+                motion: 0,
+                objects: 0,
+                dbfs: -40,
+                segment_size: 1.0,
+                regions: 0,
+                motion_heatmap: None,
+            },
+            disk_path: PathBuf::from(format!("/tmp/{id}.mp4")),
+            cumulative_base_time: 0.0,
+        }])
+    }
+
+    #[test]
+    fn cache_rejects_stale_snapshot_when_invalidation_seq_advances_in_flight() {
+        let db = ninjanvr_db::NinjaDatabase::open(":memory:").unwrap();
+        let old_segs = sample_segment("seg_old");
+        db.insert_recording(&old_segs[0].recording).unwrap();
+        let cache = VodWindowCache::new();
+        let key = VodWindowCacheKey::new("front_door", 1000.0, 1020.0, None);
+        let pre_seq = db.recordings_vod_invalidation_seq();
+        db.delete_recording_by_id("seg_old").unwrap();
+        cache.invalidate_camera("front_door");
+        let cur_seq = db.recordings_vod_invalidation_seq();
+        assert!(cur_seq > pre_seq);
+        assert!(!cache_vod_window_if_current(
+            &cache,
+            &db,
+            key.clone(),
+            pre_seq,
+            old_segs.clone()
+        ));
+        assert!(!cache.insert_with_mutation_seq_if(key.clone(), pre_seq, old_segs, || false));
+        assert!(cache.get_for_mutation_seq(&key, Some(cur_seq)).is_none());
+        assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn cache_stores_current_snapshot_and_misses_after_invalidation() {
+        let db = ninjanvr_db::NinjaDatabase::open(":memory:").unwrap();
+        let segs = sample_segment("seg_cur");
+        db.insert_recording(&segs[0].recording).unwrap();
+        let cache = VodWindowCache::new();
+        let key = VodWindowCacheKey::new("front_door", 1000.0, 1020.0, None);
+        let pre_seq = db.recordings_vod_invalidation_seq();
+        assert!(!cache_vod_window_if_current(
+            &cache,
+            &db,
+            key.clone(),
+            pre_seq,
+            Arc::new(Vec::new())
+        ));
+        assert!(cache_vod_window_if_current(
+            &cache,
+            &db,
+            key.clone(),
+            pre_seq,
+            segs
+        ));
+        let hit = cache
+            .get_for_mutation_seq(&key, Some(pre_seq))
+            .expect("cache hit");
+        assert_eq!(hit[0].recording.id, "seg_cur");
+        db.delete_recording_by_id("seg_cur").unwrap();
+        let next_seq = db.recordings_vod_invalidation_seq();
+        assert!(cache.get_for_mutation_seq(&key, Some(next_seq)).is_none());
+    }
+
+    #[test]
+    fn insert_with_mutation_seq_never_regresses_newer_entry() {
+        let cache = VodWindowCache::new();
+        let target = VodWindowCacheKey::new("front_door", 1000.0, 1020.0, None);
+        cache.insert_with_mutation_seq(target.clone(), 5, sample_segment("seg_new"));
+        cache.insert_with_mutation_seq(target.clone(), 4, sample_segment("seg_stale"));
+        let kept = cache
+            .get_for_mutation_seq(&target, Some(5))
+            .expect("newer kept");
+        assert_eq!(kept[0].recording.id, "seg_new");
+        cache.insert_with_mutation_seq(target.clone(), 5, sample_segment("seg_refreshed"));
+        let refreshed = cache
+            .get_for_mutation_seq(&target, Some(5))
+            .expect("same seq updates");
+        assert_eq!(refreshed[0].recording.id, "seg_refreshed");
     }
 }
