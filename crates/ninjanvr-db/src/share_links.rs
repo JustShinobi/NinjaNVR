@@ -146,7 +146,13 @@ impl NinjaDatabase {
             r#"
             UPDATE share_link
             SET access_count = access_count + 1,
-                last_accessed_at = ?2
+                -- Requests can finish out of order. Preserve the playback grace window.
+                last_accessed_at = CASE
+                    WHEN typeof(last_accessed_at) NOT IN ('real', 'integer')
+                      OR last_accessed_at >= 1.0e300
+                      OR last_accessed_at < ?2 THEN ?2
+                    ELSE last_accessed_at
+                END
             WHERE id = ?1
               AND typeof(revoked) = 'integer' AND revoked = 0
               AND typeof(expires_at) IN ('real', 'integer') AND expires_at < 1.0e300 AND expires_at > ?2
@@ -565,6 +571,25 @@ mod tests {
             !db.has_recently_accessed_share_links_for_target("t_g", NOW + 15.0, 5.0)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn out_of_order_views_preserve_playback_grace_after_exhaustion() -> Result<()> {
+        let db = mem_db();
+        insert(&db, "sl_late", "clip", NOW + 1800.0, Some(2));
+
+        // The earlier request finishes last and consumes the remaining view.
+        assert!(db.record_share_link_access("sl_late", NOW + 20.0)?);
+        assert!(db.record_share_link_access("sl_late", NOW + 10.0)?);
+        assert!(!db.record_share_link_access("sl_late", NOW + 30.0)?);
+        let row = db.get_share_link("sl_late")?.unwrap();
+        assert_eq!(row["access_count"], 2);
+        assert_eq!(row["last_accessed_at"], NOW + 20.0);
+
+        assert!(!db.has_active_share_links_for_target("clip", NOW + 910.0)?);
+        assert!(db.has_recently_accessed_share_links_for_target("clip", NOW + 910.0, 900.0)?);
+        assert!(!db.has_recently_accessed_share_links_for_target("clip", NOW + 920.0, 900.0)?);
+        Ok(())
     }
 
     #[test]
