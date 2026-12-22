@@ -1910,18 +1910,12 @@ async fn execute_storage_cleanup_core(
             let state_bg = state.clone();
             let cold_bg = cold_dir_opt.clone();
             tokio::task::spawn_blocking(move || {
-                let orphans = state_bg
-                    .db
-                    .prune_missing_recording_files(|db_path| {
-                        media_lifecycle::resolve_contained_recording_segment(
-                            &state_bg.media_dir,
-                            cold_bg.as_deref(),
-                            None,
-                            db_path,
-                        )
-                        .is_some()
-                    })
-                    .unwrap_or(0);
+                let orphans = ninjanvr_media::prune_missing_recordings(
+                    &state_bg.db,
+                    &state_bg.media_dir,
+                    cold_bg.as_deref(),
+                )
+                .unwrap_or(0);
                 let now_ms = (now * 1000.0) as u64;
                 let _ = state_bg.preview_frames.prune(
                     now_ms,

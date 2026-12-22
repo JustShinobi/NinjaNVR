@@ -2,6 +2,10 @@
 //! MP4 segment recording supervision, YUV420p/audio substream ingestion, tiered storage
 //! retention cleanup, cold HEVC compaction, and privacy-masked clip export.
 
+mod catalog;
+mod publication;
+pub use catalog::prune_missing_recordings;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -411,27 +415,41 @@ fn parse_duration_box(body: &[u8]) -> Option<f64> {
 /// Reads the exact video track duration in seconds from an MP4 file's `vide` `mdhd` box
 /// (falling back to `mvhd` if no `vide` track is present) in pure Rust without spawning `ffprobe`.
 pub fn probe_mp4_duration_fast(path: &Path) -> Option<f64> {
+    match probe_segment_duration(path).ok()? {
+        DurationProbe::Known(duration) => Some(duration),
+        _ => None,
+    }
+}
+
+enum DurationProbe {
+    Known(f64),
+    // An unsupported duration or a parser resource limit is not evidence of corruption.
+    Unknown,
+    Invalid,
+}
+
+fn probe_segment_duration(path: &Path) -> std::io::Result<DurationProbe> {
     use std::io::{Read, Seek, SeekFrom};
-    let (mut file, meta) = open_regular_file_nofollow(path).ok()?;
+    let (mut file, meta) = open_regular_file_nofollow(path)?;
     let file_len = meta.len();
     let mut pos = 0u64;
     let mut hdr = [0u8; 8];
     let mut boxes_seen = 0usize;
     while pos.checked_add(8).is_some_and(|end| end <= file_len) {
         if boxes_seen >= MAX_MP4_BOXES_PER_LEVEL {
-            break;
+            return Ok(DurationProbe::Unknown);
         }
         boxes_seen += 1;
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        file.read_exact(&mut hdr).ok()?;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut hdr)?;
         let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let btype = [hdr[4], hdr[5], hdr[6], hdr[7]];
         let (box_size, hdr_len) = if size32 == 1 {
             if pos.checked_add(16).is_none_or(|end| end > file_len) {
-                break;
+                return Ok(DurationProbe::Invalid);
             }
             let mut ext = [0u8; 8];
-            file.read_exact(&mut ext).ok()?;
+            file.read_exact(&mut ext)?;
             (u64::from_be_bytes(ext), 16u64)
         } else if size32 == 0 {
             (file_len - pos, 8u64)
@@ -439,18 +457,18 @@ pub fn probe_mp4_duration_fast(path: &Path) -> Option<f64> {
             (size32, 8u64)
         };
         let Some(next_pos) = pos.checked_add(box_size) else {
-            break;
+            return Ok(DurationProbe::Invalid);
         };
         if box_size < hdr_len || next_pos > file_len {
-            break;
+            return Ok(DurationProbe::Invalid);
         }
         if &btype == b"moov" {
             if box_size - hdr_len > 16 * 1024 * 1024 {
-                break;
+                return Ok(DurationProbe::Unknown);
             }
             let payload_len = (box_size - hdr_len) as usize;
             let mut moov = vec![0u8; payload_len];
-            file.read_exact(&mut moov).ok()?;
+            file.read_exact(&mut moov)?;
             let mut fallback_mvhd = None;
             let mut saw_vide_trak = false;
             let (moov_boxes, _) = iter_mp4_boxes(&moov);
@@ -459,18 +477,36 @@ pub fn probe_mp4_duration_fast(path: &Path) -> Option<f64> {
                     fallback_mvhd = parse_duration_box(b.payload);
                 } else if &b.box_type == b"trak" {
                     if let Some(vide_dur) = extract_vide_mdhd_duration(b.payload) {
-                        return Some(vide_dur);
+                        return Ok(DurationProbe::Known(vide_dur));
                     }
                     if trak_has_vide_handler(b.payload) {
                         saw_vide_trak = true;
                     }
                 }
             }
-            return if saw_vide_trak { None } else { fallback_mvhd };
+            return Ok(match fallback_mvhd {
+                Some(duration) if !saw_vide_trak => DurationProbe::Known(duration),
+                _ => DurationProbe::Unknown,
+            });
         }
         pos = next_pos;
     }
-    None
+    Ok(DurationProbe::Invalid)
+}
+
+fn staged_duration(
+    path: &Path,
+    csv_duration: Option<f64>,
+    probe: impl FnOnce(&Path) -> std::io::Result<DurationProbe>,
+) -> std::io::Result<Option<f64>> {
+    match probe(path)? {
+        DurationProbe::Known(duration) => Ok(Some(duration)),
+        DurationProbe::Unknown => Ok(csv_duration),
+        DurationProbe::Invalid => {
+            std::fs::remove_file(path)?;
+            Ok(None)
+        }
+    }
 }
 
 fn trak_has_vide_handler(trak_body: &[u8]) -> bool {
@@ -2243,6 +2279,27 @@ struct SupervisedRecorderHandle {
     join_handle: tokio::task::JoinHandle<()>,
 }
 
+/// Cancellation is only a request until the handle has been joined. A forced
+/// stop may leave FFmpeg being reaped or a blocking finalizer still running,
+/// so defer its sweep to the next recorder startup.
+async fn join_recorder(
+    mut handle: tokio::task::JoinHandle<()>,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let result = match tokio::time::timeout_at(deadline, &mut handle).await {
+        Ok(result) => result,
+        Err(_) => {
+            handle.abort();
+            handle.await
+        }
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if err.is_cancelled() => anyhow::bail!("recorder cancelled"),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Computes the capped exponential reconnect backoff (`5s -> 10s -> 20s -> 40s -> 60s`)
 /// with deterministic per-camera jitter (`0..500ms`).
 pub fn compute_recorder_backoff_delay(
@@ -2432,7 +2489,7 @@ impl RecordingEngine {
         }
     }
 
-    async fn stop_handles_gracefully(&self, mut handles: Vec<(String, SupervisedRecorderHandle)>) {
+    async fn stop_handles_gracefully(&self, handles: Vec<(String, SupervisedRecorderHandle)>) {
         if handles.is_empty() {
             return;
         }
@@ -2446,21 +2503,15 @@ impl RecordingEngine {
         }
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-        for (_, h) in &mut handles {
-            let now = tokio::time::Instant::now();
-            if now < deadline {
-                if tokio::time::timeout(deadline - now, &mut h.join_handle)
-                    .await
-                    .is_err()
-                {
-                    h.join_handle.abort();
-                }
-            } else {
-                h.join_handle.abort();
-            }
-        }
-
         for (camera, h) in handles {
+            if let Err(err) = join_recorder(h.join_handle, deadline).await {
+                warn!("Deferring staging sweep for {camera}: {err}");
+                continue;
+            }
+            if h.active_pid.load(Ordering::SeqCst) != 0 {
+                warn!("Deferring staging sweep for {camera}: child exit unconfirmed");
+                continue;
+            }
             let staging_dir = self
                 .media_dir
                 .join("recordings")
@@ -2515,9 +2566,11 @@ impl RecordingEngine {
             return;
         }
         for (camera_name, spec) in desired {
+            // Stale handles were joined above. Only replace a worker here if
+            // it finished between the two map acquisitions.
             if map
                 .get(&camera_name)
-                .is_some_and(|h| !h.join_handle.is_finished() && h.spec == spec)
+                .is_some_and(|h| !h.join_handle.is_finished())
             {
                 continue;
             }
@@ -2546,7 +2599,7 @@ impl RecordingEngine {
                     .await;
             });
 
-            if let Some(prev) = map.insert(
+            map.insert(
                 camera_name,
                 SupervisedRecorderHandle {
                     spec,
@@ -2555,11 +2608,7 @@ impl RecordingEngine {
                     active_pid,
                     join_handle,
                 },
-            ) {
-                prev.stop_flag.store(true, Ordering::SeqCst);
-                prev.stop_notify.notify_waiters();
-                prev.join_handle.abort();
-            }
+            );
         }
     }
 
@@ -2704,33 +2753,29 @@ impl RecordingEngine {
         policy: &CameraRecordPolicy,
     ) {
         let staging_dir_buf = staging_dir.to_path_buf();
-        let valid_mp4s = tokio::task::spawn_blocking(move || {
-            let mut valid = Vec::new();
-            let Ok(entries) = std::fs::read_dir(&staging_dir_buf) else {
-                return valid;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("mp4") {
-                    if probe_mp4_duration_fast(&path).is_some() {
-                        valid.push(path);
-                    } else {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                } else {
-                    let _ = std::fs::remove_file(&path);
+        let staged = tokio::task::spawn_blocking(move || {
+            let mut paths = Vec::new();
+            for entry in std::fs::read_dir(staging_dir_buf)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "mp4") {
+                    paths.push(path);
                 }
             }
-            valid.sort();
-            valid
+            paths.sort();
+            Ok::<_, std::io::Error>(paths)
         })
-        .await
-        .unwrap_or_default();
-
-        for path in valid_mp4s {
-            let _ = self
-                .finalize_closed_segment(camera, &path, 10.0, policy)
-                .await;
+        .await;
+        let Ok(Ok(paths)) = staged else {
+            warn!("Unable to scan staging directory for {camera}");
+            return;
+        };
+        for path in paths {
+            if let Err(err) = self
+                .finalize_closed_segment_at(camera, &path, None, None, policy)
+                .await
+            {
+                warn!("Deferring staged segment for {camera}: {err:#}");
+            }
         }
     }
 
@@ -2827,9 +2872,18 @@ impl RecordingEngine {
                 if pid > 0 {
                     Self::signal_recorder_sigterm(pid);
                 }
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(3500), child.wait())
-                    .await;
-                active_pid.store(0, Ordering::SeqCst);
+                let exit = match tokio::time::timeout(
+                    std::time::Duration::from_millis(3500),
+                    child.wait(),
+                )
+                .await
+                {
+                    Ok(result) => result.map(|_| ()),
+                    Err(_) => child.kill().await,
+                };
+                if exit.is_ok() {
+                    active_pid.store(0, Ordering::SeqCst);
+                }
                 break;
             }
 
@@ -2895,7 +2949,7 @@ impl RecordingEngine {
                                 &camera,
                                 &staged_path,
                                 explicit_start,
-                                seg_dur.max(0.5),
+                                Some(seg_dur.max(0.5)),
                                 &policy,
                             )
                             .await
@@ -2925,6 +2979,10 @@ impl RecordingEngine {
             } else {
                 child.wait().await
             };
+            if let Err(err) = status {
+                warn!("Unable to confirm recorder exit for {camera}: {err}");
+                break;
+            }
             active_pid.store(0, Ordering::SeqCst);
 
             if stopping
@@ -2951,28 +3009,22 @@ impl RecordingEngine {
         }
     }
 
-    async fn finalize_closed_segment(
-        &self,
-        camera: &str,
-        staged_path: &Path,
-        csv_duration: f64,
-        policy: &CameraRecordPolicy,
-    ) -> Result<()> {
-        self.finalize_closed_segment_at(camera, staged_path, None, csv_duration, policy)
-            .await
-    }
-
     async fn finalize_closed_segment_at(
         &self,
         camera: &str,
         staged_path: &Path,
         explicit_start_time: Option<f64>,
-        csv_duration: f64,
+        csv_duration: Option<f64>,
         policy: &CameraRecordPolicy,
     ) -> Result<()> {
         if !is_safe_identifier(camera) {
             anyhow::bail!("unsafe camera identifier: {camera}");
         }
+        let retry = publication::retry_timing(staged_path);
+        let (explicit_start_time, csv_duration) = match retry {
+            Some((start, duration)) => (Some(start), Some(duration)),
+            None => (explicit_start_time, csv_duration),
+        };
         let record_allowed = {
             let ledger = self.activity_ledger.read().await;
             ledger.get(camera).is_none_or(|r| r.is_record_enabled())
@@ -2988,7 +3040,7 @@ impl RecordingEngine {
 
         let prel_ledger_dbfs =
             if let Some(exp_start) = explicit_start_time.filter(|ts| ts.is_finite() && *ts > 0.0) {
-                let prel_end = exp_start + csv_duration.clamp(0.5, 60.0);
+                let prel_end = exp_start + csv_duration.unwrap_or(10.0).clamp(0.5, 60.0);
                 let ledger = self.activity_ledger.read().await;
                 ledger.get(camera).map_or(0, |ring| {
                     ring.aggregate_range_with_audio(exp_start, prel_end).3
@@ -3022,13 +3074,18 @@ impl RecordingEngine {
                     );
                 }
                 let size_bytes = meta.len();
-                if size_bytes < 1024 || !record_allowed {
-                    let _ = std::fs::remove_file(&staged_probe_path);
+                let Some(duration) =
+                    staged_duration(&staged_probe_path, csv_duration, probe_segment_duration)?
+                else {
+                    return Ok(None);
+                };
+                if !record_allowed {
+                    if retry.is_none() {
+                        std::fs::remove_file(&staged_probe_path)?;
+                    }
                     return Ok(None);
                 }
-                let duration = probe_mp4_duration_fast(&staged_probe_path)
-                    .unwrap_or(csv_duration)
-                    .clamp(0.5, 60.0);
+                let duration = duration.clamp(0.5, 60.0);
                 let start_time = explicit_start_time
                     .filter(|ts| ts.is_finite() && *ts > 0.0)
                     .or_else(|| parse_staged_start_time(&cam_probe, &staged_probe_path))
@@ -3075,13 +3132,14 @@ impl RecordingEngine {
             prel_ledger_dbfs
         };
 
-        let should_keep = if policy.keep_continuous || policy.retain_mode == "all" {
-            true
-        } else if policy.keep_motion || policy.retain_mode == "motion" {
-            motion > 0 || objects > 0 || (dbfs != 0 && dbfs > -45)
-        } else {
-            objects > 0
-        };
+        let should_keep =
+            if retry.is_some() || policy.keep_continuous || policy.retain_mode == "all" {
+                true
+            } else if policy.keep_motion || policy.retain_mode == "motion" {
+                motion > 0 || objects > 0 || (dbfs != 0 && dbfs > -45)
+            } else {
+                objects > 0
+            };
 
         let audio_cfg = {
             let cfg = self.config.read().await;
@@ -3109,7 +3167,7 @@ impl RecordingEngine {
 
         tokio::task::spawn_blocking(move || -> Result<()> {
             if !should_keep {
-                let _ = std::fs::remove_file(&staged_commit_path);
+                std::fs::remove_file(&staged_commit_path)?;
                 return Ok(());
             }
 
@@ -3129,22 +3187,17 @@ impl RecordingEngine {
             std::fs::create_dir_all(&target_dir)?;
 
             let mut final_disk_path = target_dir.join(&file_name);
-            if final_disk_path.exists() {
+            if final_disk_path.try_exists()? {
                 file_name = format!("{}-{}.mp4", dt.format("%M.%S"), &random_suffix()[..4]);
                 final_disk_path = target_dir.join(&file_name);
             }
-
-            std::fs::rename(&staged_commit_path, &final_disk_path).or_else(|_| {
-                std::fs::copy(&staged_commit_path, &final_disk_path)?;
-                std::fs::remove_file(&staged_commit_path)
-            })?;
 
             let db_canonical_path =
                 format!("/media/ninjanvr/recordings/{date_dir}/{hour_dir}/{cam_commit}/{file_name}");
             let seg_size_mb = ((size_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
             let id = format!("{:.1}-{}", start_time, random_suffix());
 
-            db_ref.insert_recording(&RecordingRow {
+            let row = RecordingRow {
                 id: id.clone(),
                 camera: cam_commit.clone(),
                 path: db_canonical_path,
@@ -3157,7 +3210,8 @@ impl RecordingEngine {
                 segment_size: seg_size_mb,
                 regions,
                 motion_heatmap: None,
-            })?;
+            };
+            publication::publish(&db_ref, &staged_commit_path, &final_disk_path, &row)?;
 
             // Emit dedicated acoustic event and ReviewSegment when audio exceeds threshold
             if let Some(audio_label) = acoustic_trigger {
@@ -4317,9 +4371,17 @@ pub fn migrate_hot_segments_to_cold(
                 continue;
             }
             let src_path = hot_rec_root.join(rel_path);
-            let Ok(src_meta) = std::fs::symlink_metadata(&src_path) else {
-                let _ = db.delete_recording_by_id(&id);
-                continue;
+            let src_meta = match std::fs::symlink_metadata(&src_path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        && catalog::confirmed_missing(hot_media_dir, Some(cold_dir), &db_path)
+                        && !db.delete_recording_if_path_matches(&id, &db_path)?
+                    {
+                        debug!("Skipping stale migration candidate {id}");
+                    }
+                    continue;
+                }
             };
             if !src_meta.file_type().is_file() {
                 warn!(
@@ -6736,6 +6798,109 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn abort_joins_recorder_before_returning_to_staging_cleanup() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (alive, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _lifetime = alive;
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+        let err = join_recorder(task, tokio::time::Instant::now())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "recorder cancelled");
+        assert_eq!(
+            dropped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[test]
+    fn staged_probe_preserves_io_failures_and_unknown_duration_but_removes_truncation() -> Result<()>
+    {
+        let path = std::env::temp_dir().join(format!("probe-{}.mp4", random_suffix()));
+        let bytes = b"\x00\x00\x00\x08moov";
+        std::fs::write(&path, bytes)?;
+        let result = staged_duration(&path, None, |_| {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(staged_duration(&path, None, probe_segment_duration)?, None);
+        assert_eq!(std::fs::read(&path)?, bytes);
+        std::fs::write(&path, b"\x00\x00\x00\x40moov")?;
+        assert_eq!(staged_duration(&path, None, probe_segment_duration)?, None);
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_insert_keeps_selected_segment_for_exactly_one_sweep_retry() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("publish-{}", random_suffix()));
+        let staging = root.join("recordings/.staging/cam");
+        std::fs::create_dir_all(&staging)?;
+        let db = NinjaDatabase::open(root.join("catalog.db"))?;
+        let cfg = NinjaConfig::from_yaml_str("cameras: {}\n", root.join("config.yml"))?;
+        let engine = RecordingEngine::new(
+            Arc::new(RwLock::new(cfg)),
+            db.clone(),
+            root.clone(),
+            new_activity_ledger(),
+        );
+        let mut policy = CameraRecordPolicy {
+            keep_continuous: true,
+            keep_motion: false,
+            continuous_substream: false,
+            retain_mode: "motion".into(),
+            audio_offset_ms: 0,
+            audio_probe_enabled: false,
+        };
+        let staged = staging.join("cam_1700000000000_seg_000000001.mp4");
+        let mut bytes = b"\x00\x00\x00\x24moov\x00\x00\x00\x1cmvhd".to_vec();
+        bytes.extend_from_slice(&[0; 12]);
+        bytes.extend_from_slice(&1000u32.to_be_bytes());
+        bytes.extend_from_slice(&9000u32.to_be_bytes());
+        bytes.extend_from_slice(b"\x00\x00\x00\x00mdat");
+        bytes.resize(2048, 0);
+        std::fs::write(&staged, &bytes)?;
+        db.execute_batch("CREATE TRIGGER reject_segment BEFORE INSERT ON recordings BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;")?;
+        let start = 1_700_000_012.25;
+        let err = engine
+            .finalize_closed_segment_at("cam", &staged, Some(start), Some(9.0), &policy)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("injected insert failure"));
+        assert!(
+            db.query_recordings("cam", start - 1.0, start + 15.0)?
+                .is_empty()
+        );
+        let destination = root.join("recordings/2023-11-14/22/cam");
+        assert_eq!(std::fs::read_dir(&destination)?.count(), 0);
+        let pending = std::fs::read_dir(&staging)?.next().unwrap()?.path();
+        assert_eq!(std::fs::read(&pending)?, bytes);
+        db.execute_batch("DROP TRIGGER reject_segment")?;
+        policy.keep_continuous = false;
+        for _ in 0..2 {
+            engine.sweep_staging_dir("cam", &staging, &policy).await;
+        }
+        let rows = db.query_recordings("cam", start - 1.0, start + 15.0)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].start_time, start);
+        assert_eq!(rows[0].duration, 9.0);
+        assert_eq!(
+            std::fs::read(root.join(strip_media_root(&rows[0].path).unwrap()))?,
+            bytes
+        );
+        assert_eq!(std::fs::read_dir(&staging)?.count(), 0);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[tokio::test]

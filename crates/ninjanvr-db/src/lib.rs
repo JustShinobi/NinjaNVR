@@ -1388,6 +1388,18 @@ impl NinjaDatabase {
         Ok(paths)
     }
 
+    /// A stale migration candidate must not invalidate a newer catalog entry.
+    pub fn delete_recording_if_path_matches(&self, id: &str, expected_path: &str) -> Result<bool> {
+        let rows = self.lock_conn().execute(
+            "DELETE FROM recordings WHERE id = ?1 AND path = ?2",
+            params![id, expected_path],
+        )?;
+        if rows > 0 {
+            self.bump_recordings_vod_invalidation();
+        }
+        Ok(rows > 0)
+    }
+
     pub fn delete_recording_by_id(&self, id: &str) -> Result<usize> {
         let conn = self.lock_conn();
         let rows = conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])?;

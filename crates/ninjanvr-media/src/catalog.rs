@@ -1,0 +1,167 @@
+//! Destructive reconciliation needs positive evidence of absence. A failed playback
+//! resolution can also mean an inaccessible mount or a containment rejection.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path};
+
+use anyhow::Result;
+use ninjanvr_db::{NinjaDatabase, strip_media_root};
+
+fn readable_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        && fs::read_dir(path).is_ok_and(|mut entries| entries.next().transpose().is_ok())
+}
+
+/// Require the actual segment directory as well as the root. A disappeared
+/// mount can leave an empty, readable directory behind at the mount point.
+fn missing_leaf(root: &Path, relative: &Path) -> bool {
+    if !matches!(fs::symlink_metadata(root.join(relative)), Err(e) if e.kind() == ErrorKind::NotFound)
+        || !readable_directory(root)
+    {
+        return false;
+    }
+    let Some(parent) = relative.parent() else {
+        return false;
+    };
+    let mut dir = root.to_path_buf();
+    for part in parent.components() {
+        dir.push(part);
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    readable_directory(&dir)
+        && matches!(fs::symlink_metadata(root.join(relative)), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
+fn safe_relative_mp4(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        && path.components().all(|part| {
+            matches!(part, Component::Normal(name) if name.to_str().is_some_and(|s| !s.starts_with('.')))
+        })
+}
+
+pub(super) fn confirmed_missing(media: &Path, cold: Option<&Path>, db_path: &str) -> bool {
+    let path = Path::new(db_path);
+    let hot = media.join("recordings");
+    if let Some(root) = cold
+        && let Ok(relative) = path.strip_prefix(root)
+    {
+        return safe_relative_mp4(relative) && missing_leaf(root, relative);
+    }
+    let Some(relative) = strip_media_root(db_path)
+        .and_then(|p| p.strip_prefix("recordings/"))
+        .map(Path::new)
+        .or_else(|| path.strip_prefix(&hot).ok())
+    else {
+        return false;
+    };
+    if !safe_relative_mp4(relative) || !missing_leaf(&hot, relative) {
+        return false;
+    }
+    // Legacy hot paths may still resolve on either layout of the cold tier.
+    // These alternative directories need never have existed.
+    cold.is_none_or(|root| {
+        readable_directory(root)
+            && [root.join(relative), root.join("recordings").join(relative)]
+                .iter()
+                .all(|candidate| matches!(fs::symlink_metadata(candidate), Err(e) if e.kind() == ErrorKind::NotFound))
+    })
+}
+
+/// Keep ambiguous entries. SQLite rechecks both ID and path after the I/O pass.
+pub fn prune_missing_recordings(
+    db: &NinjaDatabase,
+    media: &Path,
+    cold: Option<&Path>,
+) -> Result<usize> {
+    db.prune_missing_recording_files(|path| !confirmed_missing(media, cold, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{migrate_hot_segments_to_cold, random_suffix};
+    use ninjanvr_db::RecordingRow;
+
+    fn recording(id: &str) -> RecordingRow {
+        RecordingRow {
+            id: id.to_owned(),
+            camera: "cam".into(),
+            path: format!("/media/ninjanvr/recordings/cam/{id}.mp4"),
+            start_time: 1000.0,
+            end_time: 1010.0,
+            duration: 10.0,
+            motion: 0,
+            objects: 0,
+            dbfs: 0,
+            segment_size: 1.0,
+            regions: 0,
+            motion_heatmap: None,
+        }
+    }
+
+    #[test]
+    fn stale_hot_candidate_cannot_remove_migrated_recording() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tier-cas-{}", random_suffix()));
+        let cold = root.join("cold");
+        fs::create_dir_all(root.join("recordings/cam"))?;
+        let db = NinjaDatabase::open(root.join("catalog.db"))?;
+        let rec = recording("moved");
+        db.insert_recording(&rec)?;
+        fs::write(root.join("recordings/cam/moved.mp4"), b"segment")?;
+        let stale = db.list_recordings_for_tier_migration(2000.0, "/media/%/recordings/%", 1)?;
+        assert_eq!(migrate_hot_segments_to_cold(&db, &root, &cold, 2000.0)?, 1);
+        let seq = db.recordings_vod_invalidation_seq();
+        assert!(!db.delete_recording_if_path_matches(&stale[0].0, &stale[0].1)?);
+        assert_eq!(db.recordings_vod_invalidation_seq(), seq);
+        let rows = db.query_recordings("cam", 900.0, 1100.0)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, cold.join("cam/moved.mp4").to_string_lossy());
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prune_and_migration_require_healthy_storage_and_confirmed_absence() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("storage-health-{}", random_suffix()));
+        let hot = root.join("recordings");
+        let cold = root.join("cold");
+        fs::create_dir_all(&root)?;
+        let db = NinjaDatabase::open(root.join("catalog.db"))?;
+        for id in ["missing", "archived", "present"] {
+            db.insert_recording(&recording(id))?;
+        }
+        let prune = || prune_missing_recordings(&db, &root, Some(&cold));
+        assert_eq!(prune_missing_recordings(&db, &root, None)?, 0);
+        assert_eq!(migrate_hot_segments_to_cold(&db, &root, &cold, 2000.0)?, 0);
+        fs::create_dir(&hot)?;
+        assert_eq!(prune()?, 0);
+        fs::write(hot.join("cam"), b"not a directory")?;
+        assert_eq!(prune()?, 0);
+        assert_eq!(migrate_hot_segments_to_cold(&db, &root, &cold, 2000.0)?, 0);
+        assert_eq!(db.query_recordings("cam", 900.0, 1100.0)?.len(), 3);
+        fs::remove_file(hot.join("cam"))?;
+        fs::create_dir(hot.join("cam"))?;
+        fs::write(hot.join("cam/present.mp4"), b"segment")?;
+        fs::remove_dir(&cold)?;
+        assert_eq!(prune()?, 0);
+        fs::create_dir_all(cold.join("cam"))?;
+        fs::write(cold.join("cam/archived.mp4"), b"segment")?;
+        assert_eq!(prune()?, 1);
+        assert_eq!(prune()?, 0);
+        let rows = db.query_recordings("cam", 900.0, 1100.0)?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.id != "missing"));
+        db.insert_recording(&recording("missing"))?;
+        assert_eq!(migrate_hot_segments_to_cold(&db, &root, &cold, 2000.0)?, 1);
+        let rows = db.query_recordings("cam", 900.0, 1100.0)?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.id != "missing"));
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}

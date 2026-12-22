@@ -6976,17 +6976,9 @@ async fn api_recordings_sync(
     };
     let db = state.db.clone();
     let (removed_orphans, repaired_dbfs) = tokio::task::spawn_blocking(move || {
-        let removed_orphans = db
-            .prune_missing_recording_files(|db_path| {
-                media_lifecycle::resolve_contained_recording_segment(
-                    &media_dir,
-                    cold_dir_opt.as_deref(),
-                    None,
-                    db_path,
-                )
-                .is_some()
-            })
-            .unwrap_or(0);
+        let removed_orphans =
+            ninjanvr_media::prune_missing_recordings(&db, &media_dir, cold_dir_opt.as_deref())
+                .unwrap_or(0);
         let legacy_dbfs = db.list_recordings_by_dbfs(-5, 500).unwrap_or_default();
         let mut repaired_dbfs = 0usize;
         for (id, db_path) in legacy_dbfs {
@@ -7000,7 +6992,7 @@ async fn api_recordings_sync(
                 let d = ninjanvr_media::probe_mp4_audio_dbfs_fast(&safe_path);
                 if d == -5 { 0 } else { d }
             } else {
-                0
+                continue;
             };
             if db.update_recording_dbfs(&id, next_dbfs).is_ok() {
                 repaired_dbfs += 1;
