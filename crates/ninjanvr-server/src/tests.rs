@@ -5468,6 +5468,164 @@ async fn snapshot_download_falls_back_to_detect_frame_as_dated_attachment() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+// Keep blocking work queued while the test inspects a suspended request. Dropping
+// the sender also releases the worker if an assertion unwinds.
+fn with_single_blocking_worker(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+async fn pause_blocking_worker() -> tokio::sync::oneshot::Sender<()> {
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        ready.send(()).unwrap();
+        let _ = wait.blocking_recv();
+    });
+    started.await.unwrap();
+    release
+}
+
+#[test]
+fn auth_invalidation_rejects_in_flight_user_and_token_cache_fills() {
+    with_single_blocking_worker(async {
+        let gate = auth_gate::AuthSessionGate::new();
+        let db = NinjaDatabase::open(":memory:").unwrap();
+        db.create_user(
+            "operator",
+            &rand::random::<u64>().to_string(),
+            "admin",
+            1000,
+        )
+        .unwrap();
+        let (_, token) = db.create_api_token("sensor", "full", None).unwrap();
+        let release = pause_blocking_worker().await;
+        let mut user = std::pin::pin!(gate.get_user_cached_async(&db, "operator"));
+        assert!(futures_util::poll!(&mut user).is_pending());
+        gate.clone().invalidate_user("OPERATOR");
+        release.send(()).unwrap();
+        assert!(user.await.unwrap().is_some());
+        assert!(gate.try_get_cached_user(db.path(), "operator").is_none());
+
+        let release = pause_blocking_worker().await;
+        let mut verify = std::pin::pin!(gate.verify_api_token_cached_async(&db, &token, 1.0));
+        let mut active = std::pin::pin!(gate.is_api_token_active_cached_async(&db, "sensor", 1.0));
+        assert!(futures_util::poll!(&mut verify).is_pending());
+        assert!(futures_util::poll!(&mut active).is_pending());
+        gate.clone().invalidate_tokens();
+        release.send(()).unwrap();
+        assert!(verify.await.is_some());
+        assert!(active.await);
+        assert!(gate.try_get_cached_token(&token).is_none());
+        assert!(gate.token_active_cache.read().unwrap().is_empty());
+        assert!(
+            gate.verify_api_token_cached_sync(&db, &token, 1.0)
+                .is_some()
+        );
+        assert!(gate.try_get_cached_token(&token).is_some());
+    });
+}
+
+#[test]
+fn cancelled_config_caller_cannot_release_an_in_flight_commit() {
+    with_single_blocking_worker(async {
+        let ctx = setup_test_app().await;
+        let coordinator = ctx
+            .state
+            .config_coordinator
+            .clone()
+            .with_go2rtc_config_path(ctx.tmp_dir.join("go2rtc.yaml"));
+        let release = pause_blocking_worker().await;
+        {
+            let mut first = std::pin::pin!(coordinator.mutate_camera_and_persist(
+                "front_door",
+                None,
+                false,
+                |cfg| {
+                    cfg.cameras.get_mut("front_door").unwrap().hardware.protocol =
+                        Some("onvif".to_string());
+                    Ok(())
+                }
+            ));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            tokio::task::yield_now().await;
+        }
+        let mut second = std::pin::pin!(coordinator.mutate_camera_and_persist(
+            "front_door",
+            None,
+            false,
+            |cfg| {
+                let hw = &mut cfg.cameras.get_mut("front_door").unwrap().hardware;
+                assert_eq!(hw.protocol.as_deref(), Some("onvif"));
+                hw.profile_token = Some("Profile001".to_string());
+                Ok(())
+            }
+        ));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        release.send(()).unwrap();
+        second.await.unwrap();
+        let disk = NinjaConfig::load(&ctx.cfg_path).unwrap();
+        let memory = coordinator.config().read().await;
+        for cfg in [&disk, &*memory] {
+            let hw = &cfg.cameras["front_door"].hardware;
+            assert_eq!(hw.protocol.as_deref(), Some("onvif"));
+            assert_eq!(hw.profile_token.as_deref(), Some("Profile001"));
+        }
+    });
+}
+
+#[test]
+fn snapshot_encoding_releases_frame_locks_before_blocking() {
+    with_single_blocking_worker(async {
+        let ctx = setup_test_app().await;
+        let state = &ctx.state;
+        let camera = "front_door".to_string();
+        state.latest_yuv_frames.write().await.insert(
+            camera.clone(),
+            ninjanvr_media::YuvFrame {
+                camera: Arc::from(camera.as_str()),
+                timestamp: 1.0,
+                width: 64,
+                height: 64,
+                data: Arc::new(vec![128; 64 * 64 * 3 / 2]),
+            },
+        );
+        state
+            .config
+            .write()
+            .await
+            .cameras
+            .get_mut(&camera)
+            .unwrap()
+            .privacy_mask = json!(["0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0"]);
+        let jpeg = ninjanvr_vision::encode_image_jpeg(&image::RgbImage::new(64, 64)).unwrap();
+        state
+            .latest_frames
+            .write()
+            .await
+            .insert(camera.clone(), jpeg);
+        let release = pause_blocking_worker().await;
+        for ext in ["jpg", "webp"] {
+            let mut request = std::pin::pin!(api_camera_latest_frame(
+                State(state.clone()),
+                CookieJar::new(),
+                HeaderMap::new(),
+                AxumPath(camera.clone()),
+                Query(LatestFrameQuery::default()),
+                format!("/api/front_door/latest.{ext}").parse().unwrap(),
+            ));
+            assert!(futures_util::poll!(&mut request).is_pending());
+            state.latest_yuv_frames.try_write().unwrap().clear();
+            assert!(state.latest_frames.try_write().is_ok());
+        }
+        release.send(()).unwrap();
+    });
+}
+
 #[tokio::test]
 async fn latest_frame_endpoint_encodes_lazy_yuv_at_native_and_custom_heights() {
     let tmp_dir = std::env::temp_dir().join(format!("ninjanvr-lazy-yuv-{}", rand::random::<u32>()));
@@ -18585,10 +18743,15 @@ async fn phase1_onvif_wsse_password_digest_profile_discovery_and_preset_crud_wor
     //      native ONVIF SetPreset/RemovePreset AND ActionNotSupported soft-preset fallback.
     let preset_mode = Arc::new(std::sync::Mutex::new("native".to_string()));
     let preset_mode_srv = preset_mode.clone();
+    let removals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recorded = removals.clone();
     let strict_onvif_router = Router::new().route(
             "/onvif/ptz_service",
             post(move |body: String| {
                 let pmode = preset_mode_srv.lock().unwrap().clone();
+                if body.contains("RemovePreset") {
+                    recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 async move {
                     if !body.contains("#PasswordDigest")
                         || !body.contains("<wsse:Nonce")
@@ -18766,6 +18929,29 @@ async fn phase1_onvif_wsse_password_digest_profile_discovery_and_preset_crud_wor
     let soft_goto_j: Value =
         serde_json::from_slice(&to_bytes(r_soft_goto.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(soft_goto_j["source"], "soft_preset");
+
+    // A directory cannot be replaced by config.yml. Failure must never fall through
+    // to the physical camera, even when the token could name a native preset.
+    let before = removals.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(before > 0);
+    let original_path = std::mem::replace(
+        &mut state.config.write().await.config_path,
+        state.media_dir.clone(),
+    );
+    let failed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/front_door/ptz/preset/SalaPorta")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(removals.load(std::sync::atomic::Ordering::SeqCst), before);
+    state.config.write().await.config_path = original_path;
 
     let r_soft_del = app
         .clone()

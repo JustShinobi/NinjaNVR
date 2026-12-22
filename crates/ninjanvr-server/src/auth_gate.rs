@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
@@ -130,6 +131,7 @@ fn hash_api_token_cache_key(raw_token: &str) -> [u8; 32] {
 /// `AppState`-owned authentication & session gate replacing process-global singletons.
 #[derive(Clone, Debug)]
 pub struct AuthSessionGate {
+    cache_epoch: Arc<AtomicU64>,
     pub login_attempts: Arc<std::sync::Mutex<HashMap<LoginAttemptKey, LoginAttemptEntry>>>,
     pub ip_login_attempts: Arc<std::sync::Mutex<HashMap<String, LoginAttemptEntry>>>,
     pub pbkdf2_semaphore: Arc<tokio::sync::Semaphore>,
@@ -156,6 +158,7 @@ impl AuthSessionGate {
 
     pub fn with_pbkdf2_permits(permits: usize) -> Self {
         Self {
+            cache_epoch: Arc::new(AtomicU64::new(0)),
             login_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             ip_login_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pbkdf2_semaphore: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),
@@ -176,12 +179,14 @@ impl AuthSessionGate {
 
     pub fn invalidate_user(&self, username: &str) {
         let key = username.trim().to_ascii_lowercase();
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.user_cache.write() {
             guard.remove(&key);
         }
     }
 
     pub fn invalidate_tokens(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.token_verify_cache.write() {
             guard.clear();
         }
@@ -197,6 +202,7 @@ impl AuthSessionGate {
     }
 
     pub fn invalidate_all(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.user_cache.write() {
             guard.clear();
         }
@@ -215,12 +221,21 @@ impl AuthSessionGate {
         }
     }
 
-    pub fn put_cached_user(&self, db_path: &Path, username: &str, user: CachedDbUser) {
+    // Capture before starting DB work. Check under the destination write lock so
+    // invalidation either rejects this result or removes it after insertion.
+    fn epoch(&self) -> u64 {
+        self.cache_epoch.load(Ordering::Acquire)
+    }
+
+    fn put_cached_user(&self, epoch: u64, db_path: &Path, username: &str, user: CachedDbUser) {
         let key = username.trim().to_ascii_lowercase();
         let now = Instant::now();
         let Ok(mut guard) = self.user_cache.write() else {
             return;
         };
+        if self.epoch() != epoch {
+            return;
+        }
         if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_USERS {
             guard.retain(|_, v| now.duration_since(v.cached_at) < AUTH_CACHE_TTL);
             if guard.len() >= MAX_CACHED_USERS
@@ -250,10 +265,11 @@ impl AuthSessionGate {
         if let Some(cached) = self.try_get_cached_user(db.path(), username) {
             return Ok(Some(cached));
         }
+        let epoch = self.epoch();
         match db.get_user(username) {
             Ok(Some(u)) => {
                 let mapped = CachedDbUser::from(u);
-                self.put_cached_user(db.path(), username, mapped.clone());
+                self.put_cached_user(epoch, db.path(), username, mapped.clone());
                 Ok(Some(mapped))
             }
             Ok(None) => Ok(None),
@@ -269,6 +285,7 @@ impl AuthSessionGate {
         if let Some(cached) = self.try_get_cached_user(db.path(), username) {
             return Ok(Some(cached));
         }
+        let epoch = self.epoch();
         let db_path = db.path().to_path_buf();
         let db_clone = db.clone();
         let user_owned = username.to_string();
@@ -278,7 +295,7 @@ impl AuthSessionGate {
             .map_err(|_| AuthCacheLookupError)?;
         if let Some(u) = queried {
             let mapped = CachedDbUser::from(u);
-            self.put_cached_user(&db_path, username, mapped.clone());
+            self.put_cached_user(epoch, &db_path, username, mapped.clone());
             Ok(Some(mapped))
         } else {
             Ok(None)
@@ -296,12 +313,15 @@ impl AuthSessionGate {
         }
     }
 
-    pub fn put_cached_token(&self, raw_token: &str, verified: Option<(String, String)>) {
+    fn put_cached_token(&self, epoch: u64, raw_token: &str, verified: Option<(String, String)>) {
         let key = hash_api_token_cache_key(raw_token);
         let now = Instant::now();
         let Ok(mut guard) = self.token_verify_cache.write() else {
             return;
         };
+        if self.epoch() != epoch {
+            return;
+        }
         if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_TOKENS {
             guard.retain(|_, v| now.duration_since(v.cached_at) < AUTH_CACHE_TTL);
             if guard.len() >= MAX_CACHED_TOKENS
@@ -331,8 +351,9 @@ impl AuthSessionGate {
         if let Some(cached) = self.try_get_cached_token(raw_token) {
             return cached;
         }
+        let epoch = self.epoch();
         let verified = db.verify_api_token(raw_token, now_ts).ok().flatten();
-        self.put_cached_token(raw_token, verified.clone());
+        self.put_cached_token(epoch, raw_token, verified.clone());
         verified
     }
 
@@ -346,6 +367,7 @@ impl AuthSessionGate {
             return cached;
         }
         let db_clone = db.clone();
+        let epoch = self.epoch();
         let tok_owned = raw_token.to_string();
         let verified =
             tokio::task::spawn_blocking(move || db_clone.verify_api_token(&tok_owned, now_ts))
@@ -353,7 +375,7 @@ impl AuthSessionGate {
                 .ok()
                 .and_then(|r| r.ok())
                 .flatten();
-        self.put_cached_token(raw_token, verified.clone());
+        self.put_cached_token(epoch, raw_token, verified.clone());
         verified
     }
 
@@ -370,10 +392,18 @@ impl AuthSessionGate {
         {
             return active;
         }
+        let epoch = self.epoch();
         let active = db
             .is_api_token_active_by_name(&key, now_ts)
             .unwrap_or(false);
-        if let Ok(mut guard) = self.token_active_cache.write() {
+        self.put_cached_active(epoch, key, active);
+        active
+    }
+
+    fn put_cached_active(&self, epoch: u64, key: String, active: bool) {
+        if let Ok(mut guard) = self.token_active_cache.write()
+            && self.epoch() == epoch
+        {
             if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_TOKENS {
                 let now = Instant::now();
                 guard.retain(|_, (_, at)| now.duration_since(*at) < AUTH_CACHE_TTL);
@@ -383,7 +413,6 @@ impl AuthSessionGate {
             }
             guard.insert(key, (active, Instant::now()));
         }
-        active
     }
 
     pub async fn is_api_token_active_cached_async(
@@ -400,6 +429,7 @@ impl AuthSessionGate {
             return active;
         }
         let db_clone = db.clone();
+        let epoch = self.epoch();
         let key_for_db = key.clone();
         let active = tokio::task::spawn_blocking(move || {
             db_clone
@@ -408,16 +438,7 @@ impl AuthSessionGate {
         })
         .await
         .unwrap_or(false);
-        if let Ok(mut guard) = self.token_active_cache.write() {
-            if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_TOKENS {
-                let now = Instant::now();
-                guard.retain(|_, (_, at)| now.duration_since(*at) < AUTH_CACHE_TTL);
-                if guard.len() >= MAX_CACHED_TOKENS {
-                    guard.clear();
-                }
-            }
-            guard.insert(key, (active, Instant::now()));
-        }
+        self.put_cached_active(epoch, key, active);
         active
     }
 
@@ -3900,6 +3921,7 @@ pub async fn api_login(
     let db_clone = state.db.clone();
     let user_owned = trimmed_user.to_string();
     let password_owned = body.password.clone();
+    let epoch = state.auth_gate.epoch();
     let auth_res = tokio::task::spawn_blocking(move || match db_clone.get_user(&user_owned) {
         Ok(Some(db_user)) => {
             if verify_password(&password_owned, &db_user.password_hash) {
@@ -3941,6 +3963,7 @@ pub async fn api_login(
         .auth_gate
         .clear_login_failures(&rate_scope, trimmed_user);
     state.auth_gate.put_cached_user(
+        epoch,
         state.db.path(),
         &db_user.username,
         CachedDbUser::from(&db_user),

@@ -22,7 +22,7 @@ use ninjanvr_config::{
 use ninjanvr_infer::AiDetectorEngine;
 use ninjanvr_media::RecordingEngine;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tracing::warn;
 
 use crate::auth_gate::CallerPrincipal;
@@ -708,7 +708,7 @@ pub fn persist_config_yaml_atomically(path: &Path, raw_yaml: &str) -> Result<()>
 #[derive(Clone)]
 pub struct ConfigCoordinator {
     config: Arc<RwLock<NinjaConfig>>,
-    commit_lock: Arc<Mutex<()>>,
+    commit_slot: Arc<Semaphore>,
     go2rtc_config_path: PathBuf,
     go2rtc_ws_base: String,
     mse_hub: Option<MseStreamHub>,
@@ -725,7 +725,7 @@ impl ConfigCoordinator {
     pub fn new(config: Arc<RwLock<NinjaConfig>>) -> Self {
         Self {
             config,
-            commit_lock: Arc::new(Mutex::new(())),
+            commit_slot: Arc::new(Semaphore::new(1)),
             go2rtc_config_path: PathBuf::from(DEFAULT_GO2RTC_SHM_PATH),
             go2rtc_ws_base: "ws://127.0.0.1:1984".to_string(),
             mse_hub: None,
@@ -889,6 +889,33 @@ impl ConfigCoordinator {
         Ok(())
     }
 
+    async fn begin_commit(&self) -> Result<OwnedSemaphorePermit, ConfigCommitError> {
+        self.commit_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| ConfigCommitError::Persistence(e.to_string()))
+    }
+
+    // Waiting and validation are cancellable. From the first side effect onward
+    // the task owns the slot until disk, memory and runtime agree, even if the
+    // HTTP request drops its JoinHandle while a blocking write is in flight.
+    async fn finish_commit<T, E>(
+        permit: OwnedSemaphorePermit,
+        operation: impl Future<Output = Result<T, E>> + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<ConfigCommitError> + Send + 'static,
+    {
+        tokio::spawn(async move {
+            let _permit = permit;
+            operation.await
+        })
+        .await
+        .map_err(|e| ConfigCommitError::Persistence(e.to_string()))?
+    }
+
     /// Atomically validates, restores scrubbed secrets from the previous config, persists
     /// `config.yml` and `go2rtc.yaml`, reloads `detector` when detector settings changed,
     /// swaps the active `NinjaConfig`, and invalidates modified cameras in `camera_runtime`
@@ -899,7 +926,7 @@ impl ConfigCoordinator {
         detector: Option<&Arc<AiDetectorEngine>>,
         camera_runtime: Option<&CameraDriverRuntime>,
     ) -> std::result::Result<StructuredConfigCommitOutcome, ConfigCommitError> {
-        let _commit_guard = self.commit_lock.lock().await;
+        let permit = self.begin_commit().await?;
         let prev_cfg = self.config.read().await.clone();
         let path = prev_cfg.config_path.clone();
         let mut next_cfg = NinjaConfig::from_yaml_str(raw_yaml, path)
@@ -910,46 +937,8 @@ impl ConfigCoordinator {
         validate_config_labelmap_paths(&next_cfg)
             .map_err(|msg| ConfigCommitError::Validation(msg.to_string()))?;
 
-        let invalidated_cameras = diff_driver_invalidated_cameras(&prev_cfg, &next_cfg);
-        let stream_invalidated_cameras = diff_stream_invalidated_cameras(&prev_cfg, &next_cfg);
-        let go2rtc_target = self.go2rtc_config_path.clone();
-        let det_opt = detector.cloned();
-        let prev_for_det = prev_cfg.clone();
-        let (next_cfg, api_config, scrubbed_raw_yaml) = tokio::task::spawn_blocking(
-            move || -> std::result::Result<(NinjaConfig, Value, String), String> {
-                Self::persist_and_sync_go2rtc_with_path(&next_cfg, &go2rtc_target)
-                    .map_err(|err| err.to_string())?;
-                if let Some(det) = det_opt {
-                    det.reload_if_changed(&prev_for_det, &next_cfg);
-                }
-                let api_cfg = next_cfg.to_api_config();
-                let raw_yaml_out = scrub_raw_yaml_secrets_strict(&next_cfg.raw_yaml, &next_cfg);
-                Ok((next_cfg, api_cfg, raw_yaml_out))
-            },
-        )
-        .await
-        .map_err(|e| ConfigCommitError::Persistence(e.to_string()))?
-        .map_err(ConfigCommitError::Persistence)?;
-
-        *self.config.write().await = next_cfg.clone();
-        if let Some(rt) = camera_runtime {
-            for cam in &invalidated_cameras {
-                rt.invalidate_camera(cam);
-            }
-        }
-        if let Some(ref hub) = self.mse_hub {
-            for cam in &stream_invalidated_cameras {
-                hub.invalidate_camera_streams(cam).await;
-            }
-        }
-        self.reconcile_runtime_after_commit(&next_cfg, &invalidated_cameras)
-            .await;
-        Ok(StructuredConfigCommitOutcome {
-            config: next_cfg,
-            api_config,
-            scrubbed_raw_yaml,
-            invalidated_cameras,
-        })
+        self.finish_config(permit, prev_cfg, next_cfg, detector, camera_runtime)
+            .await
     }
 
     /// Backwards-compatible wrapper around [`Self::commit_raw_yaml_full`] returning the committed [`NinjaConfig`].
@@ -973,7 +962,7 @@ impl ConfigCoordinator {
         detector: Option<&Arc<AiDetectorEngine>>,
         camera_runtime: Option<&CameraDriverRuntime>,
     ) -> std::result::Result<StructuredConfigCommitOutcome, ConfigCommitError> {
-        let _commit_guard = self.commit_lock.lock().await;
+        let permit = self.begin_commit().await?;
         let prev_cfg = self.config.read().await.clone();
         let mut next_cfg = prev_cfg.clone();
         next_cfg
@@ -982,56 +971,74 @@ impl ConfigCoordinator {
         validate_config_labelmap_paths(&next_cfg)
             .map_err(|msg| ConfigCommitError::Validation(msg.to_string()))?;
 
-        let invalidated_cameras = diff_driver_invalidated_cameras(&prev_cfg, &next_cfg);
-        let stream_invalidated_cameras = diff_stream_invalidated_cameras(&prev_cfg, &next_cfg);
-        let go2rtc_target = self.go2rtc_config_path.clone();
-        let det_opt = detector.cloned();
-        let prev_for_det = prev_cfg.clone();
-        let (next_cfg, api_config, scrubbed_raw_yaml) = tokio::task::spawn_blocking(
-            move || -> std::result::Result<(NinjaConfig, Value, String), String> {
-                Self::persist_and_sync_go2rtc_with_path(&next_cfg, &go2rtc_target)
-                    .map_err(|err| err.to_string())?;
-                if let Some(det) = det_opt {
-                    det.reload_if_changed(&prev_for_det, &next_cfg);
-                }
-                let api_cfg = next_cfg.to_api_config();
-                let raw_yaml = scrub_raw_yaml_secrets_strict(&next_cfg.raw_yaml, &next_cfg);
-                Ok((next_cfg, api_cfg, raw_yaml))
-            },
-        )
-        .await
-        .map_err(|e| ConfigCommitError::Persistence(e.to_string()))?
-        .map_err(ConfigCommitError::Persistence)?;
+        self.finish_config(permit, prev_cfg, next_cfg, detector, camera_runtime)
+            .await
+    }
 
-        *self.config.write().await = next_cfg.clone();
-        if let Some(rt) = camera_runtime {
-            for cam in &invalidated_cameras {
-                rt.invalidate_camera(cam);
+    async fn finish_config(
+        &self,
+        permit: OwnedSemaphorePermit,
+        prev_cfg: NinjaConfig,
+        next_cfg: NinjaConfig,
+        detector: Option<&Arc<AiDetectorEngine>>,
+        camera_runtime: Option<&CameraDriverRuntime>,
+    ) -> std::result::Result<StructuredConfigCommitOutcome, ConfigCommitError> {
+        let coordinator = self.clone();
+        let camera_runtime = camera_runtime.cloned();
+        let detector = detector.cloned();
+        Self::finish_commit(permit, async move {
+            let invalidated_cameras = diff_driver_invalidated_cameras(&prev_cfg, &next_cfg);
+            let stream_invalidated_cameras = diff_stream_invalidated_cameras(&prev_cfg, &next_cfg);
+            let go2rtc_target = coordinator.go2rtc_config_path.clone();
+            let prev_for_det = prev_cfg;
+            let (next_cfg, api_config, scrubbed_raw_yaml) = tokio::task::spawn_blocking(
+                move || -> std::result::Result<(NinjaConfig, Value, String), String> {
+                    Self::persist_and_sync_go2rtc_with_path(&next_cfg, &go2rtc_target)
+                        .map_err(|err| err.to_string())?;
+                    if let Some(det) = detector {
+                        det.reload_if_changed(&prev_for_det, &next_cfg);
+                    }
+                    let api_cfg = next_cfg.to_api_config();
+                    let raw_yaml = scrub_raw_yaml_secrets_strict(&next_cfg.raw_yaml, &next_cfg);
+                    Ok((next_cfg, api_cfg, raw_yaml))
+                },
+            )
+            .await
+            .map_err(|e| ConfigCommitError::Persistence(e.to_string()))?
+            .map_err(ConfigCommitError::Persistence)?;
+
+            *coordinator.config.write().await = next_cfg.clone();
+            if let Some(rt) = camera_runtime {
+                for cam in &invalidated_cameras {
+                    rt.invalidate_camera(cam);
+                }
             }
-        }
-        if let Some(ref hub) = self.mse_hub {
-            for cam in &stream_invalidated_cameras {
-                hub.invalidate_camera_streams(cam).await;
+            if let Some(ref hub) = coordinator.mse_hub {
+                for cam in &stream_invalidated_cameras {
+                    hub.invalidate_camera_streams(cam).await;
+                }
             }
-        }
-        self.reconcile_runtime_after_commit(&next_cfg, &invalidated_cameras)
-            .await;
-        Ok(StructuredConfigCommitOutcome {
-            config: next_cfg,
-            api_config,
-            scrubbed_raw_yaml,
-            invalidated_cameras,
+            coordinator
+                .reconcile_runtime_after_commit(&next_cfg, &invalidated_cameras)
+                .await;
+            Ok(StructuredConfigCommitOutcome {
+                config: next_cfg,
+                api_config,
+                scrubbed_raw_yaml,
+                invalidated_cameras,
+            })
         })
+        .await
     }
 
     /// Publishes validated target model artifacts into `media_dir/models` (and mirrors them into
     /// `db_path`'s parent `models/`), activates the pre-compiled primary detector candidate
     /// (`compiled`) plus any default-model named pool entries, and persists `final_patch` to
-    /// `config.yml` — all serialized under `commit_lock` *after* re-verifying rollback safety.
+    /// `config.yml` — all serialized under `commit_slot` *after* re-verifying rollback safety.
     #[expect(clippy::too_many_arguments)]
     pub async fn commit_precompiled_detector_model(
         &self,
-        bundle: &crate::detector_manager::StagedModelUploadBundle,
+        bundle: crate::detector_manager::StagedModelUploadBundle,
         media_dir: &Path,
         db_path: &Path,
         final_patch: &Value,
@@ -1039,7 +1046,7 @@ impl ConfigCoordinator {
         final_model_path: String,
         detector: &Arc<AiDetectorEngine>,
     ) -> std::result::Result<ModelDeployOutcome, ConfigCommitError> {
-        let _commit_guard = self.commit_lock.lock().await;
+        let permit = self.begin_commit().await?;
         let prev_cfg = self.config.read().await.clone();
         let mut next_cfg = prev_cfg.clone();
         next_cfg
@@ -1055,87 +1062,101 @@ impl ConfigCoordinator {
             });
         }
 
-        crate::atomic_write_within_media_subdir(
-            media_dir,
-            "models",
-            &bundle.safe_filename,
-            &bundle.model_bytes,
-        )
-        .await
-        .map_err(|e| ConfigCommitError::Validation(e.to_string()))?;
-
-        if let (Some(w_bytes), Some(w_final_name)) =
-            (&bundle.weights_bytes, bundle.weights_filename.as_deref())
-        {
-            crate::atomic_write_within_media_subdir(media_dir, "models", w_final_name, w_bytes)
-                .await
-                .map_err(|e| ConfigCommitError::Validation(e.to_string()))?;
-        }
-
-        crate::atomic_write_within_media_subdir(
-            media_dir,
-            "models",
-            &bundle.safe_labelmap_name,
-            bundle.labelmap_text.as_bytes(),
-        )
-        .await
-        .map_err(|e| ConfigCommitError::Validation(e.to_string()))?;
-
-        if let Some(db_parent) = db_path.parent() {
-            let _ = crate::atomic_write_within_media_subdir(
-                db_parent,
+        let coordinator = self.clone();
+        let media_dir = media_dir.to_owned();
+        let db_path = db_path.to_owned();
+        let detector = detector.clone();
+        Self::finish_commit(permit, async move {
+            crate::atomic_write_within_media_subdir(
+                &media_dir,
                 "models",
                 &bundle.safe_filename,
                 &bundle.model_bytes,
             )
-            .await;
+            .await
+            .map_err(|e| ConfigCommitError::Validation(e.to_string()))?;
+
             if let (Some(w_bytes), Some(w_final_name)) =
                 (&bundle.weights_bytes, bundle.weights_filename.as_deref())
             {
-                let _ = crate::atomic_write_within_media_subdir(
-                    db_parent,
+                crate::atomic_write_within_media_subdir(
+                    &media_dir,
                     "models",
                     w_final_name,
                     w_bytes,
                 )
-                .await;
+                .await
+                .map_err(|e| ConfigCommitError::Validation(e.to_string()))?;
             }
-            let _ = crate::atomic_write_within_media_subdir(
-                db_parent,
+
+            crate::atomic_write_within_media_subdir(
+                &media_dir,
                 "models",
                 &bundle.safe_labelmap_name,
                 bundle.labelmap_text.as_bytes(),
             )
-            .await;
-        }
+            .await
+            .map_err(|e| ConfigCommitError::Validation(e.to_string()))?;
 
-        let det_for_act = detector.clone();
-        let go2rtc_target = self.go2rtc_config_path.clone();
-        let cfg_for_persist = next_cfg.clone();
-        let persisted_res = tokio::task::spawn_blocking(move || {
-            det_for_act.activate_compiled_primary(compiled, final_model_path, &cfg_for_persist);
-            Self::persist_and_sync_go2rtc_with_path(&cfg_for_persist, &go2rtc_target)
+            if let Some(db_parent) = db_path.parent() {
+                let _ = crate::atomic_write_within_media_subdir(
+                    db_parent,
+                    "models",
+                    &bundle.safe_filename,
+                    &bundle.model_bytes,
+                )
+                .await;
+                if let (Some(w_bytes), Some(w_final_name)) =
+                    (&bundle.weights_bytes, bundle.weights_filename.as_deref())
+                {
+                    let _ = crate::atomic_write_within_media_subdir(
+                        db_parent,
+                        "models",
+                        w_final_name,
+                        w_bytes,
+                    )
+                    .await;
+                }
+                let _ = crate::atomic_write_within_media_subdir(
+                    db_parent,
+                    "models",
+                    &bundle.safe_labelmap_name,
+                    bundle.labelmap_text.as_bytes(),
+                )
+                .await;
+            }
+
+            let det_for_act = detector;
+            let go2rtc_target = coordinator.go2rtc_config_path.clone();
+            let cfg_for_persist = next_cfg.clone();
+            let persisted_res = tokio::task::spawn_blocking(move || {
+                det_for_act.activate_compiled_primary(compiled, final_model_path, &cfg_for_persist);
+                Self::persist_and_sync_go2rtc_with_path(&cfg_for_persist, &go2rtc_target)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .and_then(|r| r);
+
+            let persisted = match persisted_res {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!("Uploaded model is active but config.yml could not be updated: {err:#}");
+                    false
+                }
+            };
+            if persisted || next_cfg.config_path.as_os_str().is_empty() {
+                let cfg_snap = next_cfg.clone();
+                *coordinator.config.write().await = next_cfg;
+                coordinator
+                    .reconcile_runtime_after_commit(&cfg_snap, &[])
+                    .await;
+            }
+            Ok(ModelDeployOutcome::Deployed {
+                loaded: now_loaded,
+                persisted,
+            })
         })
         .await
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .and_then(|r| r);
-
-        let persisted = match persisted_res {
-            Ok(()) => true,
-            Err(err) => {
-                warn!("Uploaded model is active but config.yml could not be updated: {err:#}");
-                false
-            }
-        };
-        if persisted || next_cfg.config_path.as_os_str().is_empty() {
-            let cfg_snap = next_cfg.clone();
-            *self.config.write().await = next_cfg;
-            self.reconcile_runtime_after_commit(&cfg_snap, &[]).await;
-        }
-        Ok(ModelDeployOutcome::Deployed {
-            loaded: now_loaded,
-            persisted,
-        })
     }
 
     /// Atomically applies a detector `model_patch`, reloads `detector` with `labelmap`,
@@ -1147,7 +1168,7 @@ impl ConfigCoordinator {
         labelmap: BTreeMap<i32, String>,
         detector: &Arc<AiDetectorEngine>,
     ) -> std::result::Result<ModelDeployOutcome, ConfigCommitError> {
-        let _commit_guard = self.commit_lock.lock().await;
+        let permit = self.begin_commit().await?;
         let prev_cfg = self.config.read().await.clone();
         let mut next_cfg = prev_cfg.clone();
         next_cfg
@@ -1156,57 +1177,66 @@ impl ConfigCoordinator {
         validate_config_labelmap_paths(&next_cfg)
             .map_err(|msg| ConfigCommitError::Validation(msg.to_string()))?;
 
-        let det_for_reload = detector.clone();
-        let cfg_for_reload = next_cfg.clone();
-        let (was_loaded, now_loaded) = tokio::task::spawn_blocking(move || {
-            let was_loaded = det_for_reload.runtime_catalog().loaded;
-            det_for_reload.reload(&cfg_for_reload);
-            let now_loaded = det_for_reload.runtime_catalog().loaded;
-            if !should_rollback_model_deploy(was_loaded, now_loaded) {
-                det_for_reload.set_labelmap(labelmap);
-            }
-            (was_loaded, now_loaded)
-        })
-        .await
-        .map_err(|e| ConfigCommitError::Persistence(format!("Detector reload task failed: {e}")))?;
-
-        if should_rollback_model_deploy(was_loaded, now_loaded) {
-            let det_for_rollback = detector.clone();
-            let prev_for_rollback = prev_cfg.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                det_for_rollback.reload(&prev_for_rollback);
+        let coordinator = self.clone();
+        let detector = detector.clone();
+        Self::finish_commit(permit, async move {
+            let det_for_reload = detector.clone();
+            let cfg_for_reload = next_cfg.clone();
+            let (was_loaded, now_loaded) = tokio::task::spawn_blocking(move || {
+                let was_loaded = det_for_reload.runtime_catalog().loaded;
+                det_for_reload.reload(&cfg_for_reload);
+                let now_loaded = det_for_reload.runtime_catalog().loaded;
+                if !should_rollback_model_deploy(was_loaded, now_loaded) {
+                    det_for_reload.set_labelmap(labelmap);
+                }
+                (was_loaded, now_loaded)
             })
-            .await;
-            return Ok(ModelDeployOutcome::RolledBack {
-                previous_model_path: prev_cfg.model.path,
-            });
-        }
+            .await
+            .map_err(|e| {
+                ConfigCommitError::Persistence(format!("Detector reload task failed: {e}"))
+            })?;
 
-        let go2rtc_target = self.go2rtc_config_path.clone();
-        let cfg_for_persist = next_cfg.clone();
-        let persisted_res = tokio::task::spawn_blocking(move || {
-            Self::persist_and_sync_go2rtc_with_path(&cfg_for_persist, &go2rtc_target)
+            if should_rollback_model_deploy(was_loaded, now_loaded) {
+                let det_for_rollback = detector.clone();
+                let prev_for_rollback = prev_cfg.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    det_for_rollback.reload(&prev_for_rollback);
+                })
+                .await;
+                return Ok(ModelDeployOutcome::RolledBack {
+                    previous_model_path: prev_cfg.model.path,
+                });
+            }
+
+            let go2rtc_target = coordinator.go2rtc_config_path.clone();
+            let cfg_for_persist = next_cfg.clone();
+            let persisted_res = tokio::task::spawn_blocking(move || {
+                Self::persist_and_sync_go2rtc_with_path(&cfg_for_persist, &go2rtc_target)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .and_then(|r| r);
+
+            let persisted = match persisted_res {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!("Uploaded model is active but config.yml could not be updated: {err:#}");
+                    false
+                }
+            };
+            if persisted || next_cfg.config_path.as_os_str().is_empty() {
+                let cfg_snap = next_cfg.clone();
+                *coordinator.config.write().await = next_cfg;
+                coordinator
+                    .reconcile_runtime_after_commit(&cfg_snap, &[])
+                    .await;
+            }
+            Ok(ModelDeployOutcome::Deployed {
+                loaded: now_loaded,
+                persisted,
+            })
         })
         .await
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .and_then(|r| r);
-
-        let persisted = match persisted_res {
-            Ok(()) => true,
-            Err(err) => {
-                warn!("Uploaded model is active but config.yml could not be updated: {err:#}");
-                false
-            }
-        };
-        if persisted || next_cfg.config_path.as_os_str().is_empty() {
-            let cfg_snap = next_cfg.clone();
-            *self.config.write().await = next_cfg;
-            self.reconcile_runtime_after_commit(&cfg_snap, &[]).await;
-        }
-        Ok(ModelDeployOutcome::Deployed {
-            loaded: now_loaded,
-            persisted,
-        })
     }
 
     /// Serializes a camera-scoped configuration mutation under the instance commit lock,
@@ -1223,38 +1253,47 @@ impl ConfigCoordinator {
     where
         F: FnOnce(&mut NinjaConfig) -> Result<R>,
     {
-        let _commit_guard = self.commit_lock.lock().await;
+        let permit = self.begin_commit().await?;
         let mut next_cfg = self.config.read().await.clone();
         let result = mutator(&mut next_cfg)?;
         next_cfg.refresh_raw_yaml()?;
 
-        let has_custom_go2rtc = self.go2rtc_config_path != Path::new(DEFAULT_GO2RTC_SHM_PATH)
-            && !self.go2rtc_config_path.as_os_str().is_empty();
-        let next_cfg = if next_cfg.config_path.as_os_str().is_empty() && !has_custom_go2rtc {
-            Self::persist_and_sync_go2rtc(&next_cfg)?;
-            next_cfg
-        } else {
-            let go2rtc_target = self.go2rtc_config_path.clone();
-            tokio::task::spawn_blocking(move || -> Result<NinjaConfig> {
-                Self::persist_and_sync_go2rtc_with_path(&next_cfg, &go2rtc_target)?;
-                Ok(next_cfg)
-            })
-            .await
-            .context("Configuration persistence blocking task failed")??
-        };
+        let coordinator = self.clone();
+        let camera = camera.to_owned();
+        let camera_runtime = camera_runtime.cloned();
+        Self::finish_commit(permit, async move {
+            let has_custom_go2rtc = coordinator.go2rtc_config_path
+                != Path::new(DEFAULT_GO2RTC_SHM_PATH)
+                && !coordinator.go2rtc_config_path.as_os_str().is_empty();
+            let next_cfg = if next_cfg.config_path.as_os_str().is_empty() && !has_custom_go2rtc {
+                Self::persist_and_sync_go2rtc(&next_cfg)?;
+                next_cfg
+            } else {
+                let go2rtc_target = coordinator.go2rtc_config_path.clone();
+                tokio::task::spawn_blocking(move || -> Result<NinjaConfig> {
+                    Self::persist_and_sync_go2rtc_with_path(&next_cfg, &go2rtc_target)?;
+                    Ok(next_cfg)
+                })
+                .await
+                .context("Configuration persistence blocking task failed")??
+            };
 
-        *self.config.write().await = next_cfg.clone();
-        if invalidate_driver {
-            if let Some(rt) = camera_runtime {
-                rt.invalidate_camera(camera);
+            *coordinator.config.write().await = next_cfg.clone();
+            if invalidate_driver {
+                if let Some(rt) = camera_runtime {
+                    rt.invalidate_camera(&camera);
+                }
+                if let Some(ref hub) = coordinator.mse_hub {
+                    hub.invalidate_camera_streams(&camera).await;
+                }
+                let invalidated = [camera];
+                coordinator
+                    .reconcile_runtime_after_commit(&next_cfg, &invalidated)
+                    .await;
             }
-            if let Some(ref hub) = self.mse_hub {
-                hub.invalidate_camera_streams(camera).await;
-            }
-            let invalidated = [camera.to_string()];
-            self.reconcile_runtime_after_commit(&next_cfg, &invalidated)
-                .await;
-        }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
         Ok(result)
     }
 }

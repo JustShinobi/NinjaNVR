@@ -3,14 +3,14 @@
 //! Owned by [`crate::AppState`] (zero process-global singletons) so parallel tests and config
 //! reloads stay isolated.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 pub const MAX_ACTIVE_EXPORT_JOBS: usize = 24;
 const MAX_TERMINAL_JOBS: usize = 128;
@@ -58,6 +58,7 @@ pub struct ExportJobSnapshot {
 struct ExportJobEntry {
     snapshot: ExportJobSnapshot,
     cancel_flag: Arc<AtomicBool>,
+    stopped: Arc<Notify>,
     last_ws_emit: Option<Instant>,
     last_ws_pct: f64,
 }
@@ -65,7 +66,24 @@ struct ExportJobEntry {
 #[derive(Clone)]
 pub struct ExportJobManager {
     jobs: Arc<RwLock<BTreeMap<String, ExportJobEntry>>>,
+    reserved: Arc<RwLock<HashSet<String>>>,
     pub worker_semaphore: Arc<Semaphore>,
+}
+
+// An ID remains reserved until the worker's file and DB cleanup has finished,
+// even when its visible job was already removed or pruned.
+pub(crate) struct ExportReservation {
+    pub id: String,
+    reserved: Arc<RwLock<HashSet<String>>>,
+}
+
+impl Drop for ExportReservation {
+    fn drop(&mut self) {
+        self.reserved
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
 }
 
 impl Default for ExportJobManager {
@@ -78,7 +96,30 @@ impl ExportJobManager {
     pub fn new(max_concurrent_jobs: usize) -> Self {
         Self {
             jobs: Arc::new(RwLock::new(BTreeMap::new())),
+            reserved: Arc::new(RwLock::new(HashSet::new())),
             worker_semaphore: Arc::new(Semaphore::new(max_concurrent_jobs.max(1))),
+        }
+    }
+
+    pub(crate) fn reserve(&self, id: String) -> Option<ExportReservation> {
+        let mut reserved = self.reserved.write().ok()?;
+        if self.jobs.read().ok()?.contains_key(&id) || !reserved.insert(id.clone()) {
+            return None;
+        }
+        Some(ExportReservation {
+            id,
+            reserved: self.reserved.clone(),
+        })
+    }
+
+    pub(crate) async fn wait_for_cancel(&self, id: &str) {
+        let stopped = self
+            .jobs
+            .read()
+            .ok()
+            .and_then(|jobs| jobs.get(id).map(|job| job.stopped.clone()));
+        if let Some(stopped) = stopped {
+            stopped.notified().await;
         }
     }
 
@@ -109,7 +150,7 @@ impl ExportJobManager {
             .values()
             .filter(|e| !e.snapshot.status.is_terminal())
             .count();
-        if active_count >= MAX_ACTIVE_EXPORT_JOBS {
+        if active_count >= MAX_ACTIVE_EXPORT_JOBS || guard.contains_key(&id) {
             return Err(MAX_ACTIVE_EXPORT_JOBS);
         }
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -133,6 +174,7 @@ impl ExportJobManager {
             ExportJobEntry {
                 snapshot: snapshot.clone(),
                 cancel_flag: cancel_flag.clone(),
+                stopped: Arc::new(Notify::new()),
                 last_ws_emit: None,
                 last_ws_pct: 0.0,
             },
@@ -184,7 +226,10 @@ impl ExportJobManager {
     pub fn mark_running(&self, id: &str, now_sec: f64) -> Option<ExportJobSnapshot> {
         let mut guard = self.jobs.write().ok()?;
         let entry = guard.get_mut(id)?;
-        if entry.cancel_flag.load(Ordering::SeqCst) || entry.snapshot.status.is_terminal() {
+        if entry.snapshot.status.is_terminal() {
+            return None;
+        }
+        if entry.cancel_flag.load(Ordering::SeqCst) {
             entry.snapshot.status = ExportJobStatus::Cancelled;
             entry.snapshot.updated_at = now_sec;
             return None;
@@ -243,9 +288,10 @@ impl ExportJobManager {
     ) -> Option<ExportJobSnapshot> {
         let mut guard = self.jobs.write().ok()?;
         let entry = guard.get_mut(id)?;
-        if entry.cancel_flag.load(Ordering::SeqCst)
-            || entry.snapshot.status == ExportJobStatus::Cancelled
-        {
+        if entry.snapshot.status.is_terminal() {
+            return None;
+        }
+        if entry.cancel_flag.load(Ordering::SeqCst) {
             entry.snapshot.status = ExportJobStatus::Cancelled;
             entry.snapshot.updated_at = now_sec;
             return None;
@@ -268,9 +314,7 @@ impl ExportJobManager {
         let mut guard = self.jobs.write().ok()?;
         let entry = guard.get_mut(id)?;
         // Timeouts also set the stop flag. Only cancel() records a user cancellation.
-        if entry.snapshot.status == ExportJobStatus::Cancelled {
-            entry.snapshot.error = None;
-            entry.snapshot.updated_at = now_sec;
+        if entry.snapshot.status.is_terminal() {
             return Some(entry.snapshot.clone());
         }
         entry.snapshot.status = ExportJobStatus::Failed;
@@ -283,8 +327,9 @@ impl ExportJobManager {
     pub fn cancel(&self, id: &str, now_sec: f64) -> Option<ExportJobSnapshot> {
         let mut guard = self.jobs.write().ok()?;
         let entry = guard.get_mut(id)?;
-        entry.cancel_flag.store(true, Ordering::SeqCst);
         if !entry.snapshot.status.is_terminal() {
+            entry.cancel_flag.store(true, Ordering::SeqCst);
+            entry.stopped.notify_one();
             entry.snapshot.status = ExportJobStatus::Cancelled;
             entry.snapshot.error = None;
             entry.snapshot.updated_at = now_sec;
@@ -302,6 +347,7 @@ impl ExportJobManager {
             && let Some(entry) = guard.remove(id)
         {
             entry.cancel_flag.store(true, Ordering::SeqCst);
+            entry.stopped.notify_one();
         }
     }
 
@@ -462,6 +508,47 @@ impl HistoricalFrameCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_worker_callbacks_cannot_overwrite_terminal_jobs() {
+        let mgr = ExportJobManager::default();
+        for id in ["cancelled", "completed", "failed"] {
+            mgr.register_queued(id.into(), "yard".into(), id.into(), 1.0, 2.0, true, 3.0);
+            mgr.mark_running(id, 4.0).unwrap();
+            let done = match id {
+                "cancelled" => mgr.cancel(id, 5.0),
+                "completed" => mgr.mark_completed(id, "video".into(), "thumb".into(), 5.0),
+                _ => mgr.mark_failed(id, "timeout".into(), 5.0),
+            }
+            .unwrap();
+            assert!(mgr.mark_running(id, 6.0).is_none());
+            assert!(mgr.update_progress(id, 0.9, 6.0).is_none());
+            assert!(
+                mgr.mark_completed(id, "late".into(), "late".into(), 6.0)
+                    .is_none()
+            );
+            mgr.mark_failed(id, "late".into(), 6.0);
+            let current = mgr.cancel(id, 6.0).unwrap();
+            assert_eq!(current.status, done.status);
+            assert_eq!(current.updated_at, done.updated_at);
+            assert_eq!(current.video_url, done.video_url);
+            assert_eq!(current.error, done.error);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_retains_id_until_cleanup_even_after_removal() {
+        let mgr = ExportJobManager::default();
+        let id = "yard_1_2";
+        let lease = mgr.reserve(id.into()).unwrap();
+        mgr.register_queued(id.into(), "yard".into(), id.into(), 1.0, 2.0, true, 3.0);
+        mgr.cancel(id, 4.0).unwrap();
+        assert!(futures_util::poll!(std::pin::pin!(mgr.wait_for_cancel(id))).is_ready());
+        mgr.remove(id);
+        assert!(mgr.reserve(id.into()).is_none());
+        drop(lease);
+        assert!(mgr.reserve(id.into()).is_some());
+    }
 
     #[test]
     fn export_timeout_is_reported_as_failure_unless_user_cancelled() {

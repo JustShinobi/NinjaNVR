@@ -7591,7 +7591,7 @@ async fn api_export_job_cancel(
 struct ExportInProgressGuard {
     db: NinjaDatabase,
     media_dir: PathBuf,
-    id: String,
+    reservation: export_jobs::ExportReservation,
     video_rel: String,
     thumb_rel: String,
     armed: bool,
@@ -7608,8 +7608,8 @@ impl Drop for ExportInProgressGuard {
         if !self.armed {
             return;
         }
-        let _ = self.db.delete_export(&self.id);
-        cleanup_share_clip_artifacts(&self.media_dir, &self.id);
+        let _ = self.db.delete_export(&self.reservation.id);
+        cleanup_share_clip_artifacts(&self.media_dir, &self.reservation.id);
         let (safe_vpath, safe_tpath) =
             resolve_safe_export_unlink_paths(&self.media_dir, &self.video_rel, &self.thumb_rel);
         if let Some(vp) = safe_vpath {
@@ -7620,8 +7620,8 @@ impl Drop for ExportInProgressGuard {
         }
         let exports_dir = self.media_dir.join("exports");
         let clips_dir = self.media_dir.join("clips");
-        remove_non_symlink_dir_child(&exports_dir, &format!("{}.mp4", self.id));
-        remove_non_symlink_dir_child(&clips_dir, &format!("{}.webp", self.id));
+        remove_non_symlink_dir_child(&exports_dir, &format!("{}.mp4", self.reservation.id));
+        remove_non_symlink_dir_child(&clips_dir, &format!("{}.webp", self.reservation.id));
     }
 }
 
@@ -7749,8 +7749,6 @@ async fn api_export_create(
             format!("{camera}_{s_us}us_{e_us}us-{:08x}", rand::random::<u32>())
         }
     };
-    let export_lock = acquire_share_clip_lock(&state, &base_id).await;
-    let _export_guard = export_lock.lock().await;
     let sync_sem_permit = if !run_async {
         let Ok(permit) = state.share_engine.ffmpeg_semaphore.acquire().await else {
             return (
@@ -7774,7 +7772,7 @@ async fn api_export_create(
     let name_for_reg = name.clone();
     let cold_for_reg = cold_dir_opt.clone();
     let reg_res = tokio::task::spawn_blocking(
-        move || -> std::result::Result<(String, String, String), (StatusCode, String)> {
+        move || -> std::result::Result<ExportInProgressGuard, (StatusCode, String)> {
             if run_async {
                 let mut segs = state_for_reg
                     .db
@@ -7830,32 +7828,34 @@ async fn api_export_create(
                     .is_ok();
                     Ok(mp4_exists || webp_exists)
                 };
-            let id = if !export_id_exists(&base_id_owned)? {
-                base_id_owned
-            } else {
-                let mut resolved_unique = None;
-                for _ in 0..64 {
-                    let cand = format!("{base_id_owned}-{:08x}", rand::random::<u32>());
-                    if !export_id_exists(&cand)? {
-                        resolved_unique = Some(cand);
-                        break;
-                    }
+            let mut reservation = None;
+            for attempt in 0..=64 {
+                let candidate = if attempt == 0 {
+                    base_id_owned.clone()
+                } else {
+                    format!("{base_id_owned}-{:08x}", rand::random::<u32>())
+                };
+                if let Some(lease) = state_for_reg.export_jobs.reserve(candidate)
+                    && !export_id_exists(&lease.id)?
+                {
+                    reservation = Some(lease);
+                    break;
                 }
-                resolved_unique.ok_or_else(|| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Failed to allocate a unique export identifier after 64 attempts"
-                            .to_string(),
-                    )
-                })?
-            };
+            }
+            let reservation = reservation.ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to allocate a unique export identifier".to_string(),
+                )
+            })?;
+            let id = reservation.id.clone();
             cleanup_share_clip_artifacts(&state_for_reg.media_dir, &id);
             let video_rel = format!("/media/ninjanvr/exports/{id}.mp4");
             let thumb_rel = format!("/media/ninjanvr/clips/{id}.webp");
             state_for_reg
                 .db
                 .insert_export(&ExportRow {
-                    id: id.clone(),
+                    id,
                     camera: cam_for_reg,
                     name: name_for_reg,
                     date: now,
@@ -7869,12 +7869,21 @@ async fn api_export_create(
                         format!("Failed to register export in database: {e}"),
                     )
                 })?;
-            Ok((id, video_rel, thumb_rel))
+            // If the caller goes away during registration, dropping the detached
+            // task's result must also remove the in-progress row.
+            Ok(ExportInProgressGuard {
+                db: state_for_reg.db,
+                media_dir: state_for_reg.media_dir,
+                reservation,
+                video_rel,
+                thumb_rel,
+                armed: true,
+            })
         },
     )
     .await;
-    let (id, video_rel, thumb_rel) = match reg_res {
-        Ok(Ok(triple)) => triple,
+    let mut in_progress_guard = match reg_res {
+        Ok(Ok(guard)) => guard,
         Ok(Err((code, msg))) => {
             return (code, Json(json!({ "success": false, "message": msg }))).into_response();
         }
@@ -7889,17 +7898,9 @@ async fn api_export_create(
                 .into_response();
         }
     };
-    let mut in_progress_guard = ExportInProgressGuard {
-        db: state.db.clone(),
-        media_dir: state.media_dir.clone(),
-        id: id.clone(),
-        video_rel,
-        thumb_rel,
-        armed: true,
-    };
+    let id = in_progress_guard.reservation.id.clone();
 
     if run_async {
-        drop(_export_guard);
         let (queued_snap, cancel_flag) = match state.export_jobs.try_register_queued(
             id.clone(),
             camera.clone(),
@@ -7937,8 +7938,6 @@ async fn api_export_create(
                 .worker_semaphore
                 .clone()
                 .acquire_owned();
-            let mut cancel_poll = tokio::time::interval(Duration::from_millis(100));
-            cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let _worker_permit = tokio::select! {
                 res = permit_fut => {
                     match res {
@@ -7955,14 +7954,7 @@ async fn api_export_create(
                         }
                     }
                 }
-                _ = async {
-                    loop {
-                        cancel_poll.tick().await;
-                        if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                            break;
-                        }
-                    }
-                } => {
+                _ = bg_state.export_jobs.wait_for_cancel(&bg_id) => {
                     drop(guard);
                     return;
                 }
@@ -9981,7 +9973,7 @@ async fn api_camera_ptz_preset_delete(
     // Check if it is a soft preset first
     let clean_tok_owned = clean_tok.to_string();
     let cam_for_soft = camera.clone();
-    let removed_soft_name: Option<String> = state
+    let removed_soft_name = match state
         .config_coordinator
         .mutate_camera_and_persist(&camera, None, false, move |cfg_guard| {
             let mut removed_name = None;
@@ -10002,10 +9994,21 @@ async fn api_camera_ptz_preset_delete(
             Ok(removed_name)
         })
         .await
-        .unwrap_or_else(|err| {
+    {
+        Ok(name) => name,
+        Err(err) => {
             warn!("Failed to persist config.yml after deleting soft preset: {err:#}");
-            None
-        });
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "success": false,
+                    "operation": "RemovePreset",
+                    "message": "Failed to persist preset configuration"
+                })),
+            )
+                .into_response();
+        }
+    };
     if let Some(soft_name) = removed_soft_name {
         state
             .camera_driver_runtime
@@ -11721,7 +11724,8 @@ async fn api_camera_latest_frame(
     };
 
     // 2. Encode on demand from latest_yuv_frames (zero-copy raw YuvFrame) on blocking pool
-    if let Some(raw_yuv) = state.latest_yuv_frames.read().await.get(&camera).cloned() {
+    let raw_yuv = state.latest_yuv_frames.read().await.get(&camera).cloned();
+    if let Some(raw_yuv) = raw_yuv {
         let priv_for_yuv = priv_mask.clone();
         let yuv_res =
             tokio::task::spawn_blocking(move || -> std::result::Result<(Bytes, u64), bool> {
@@ -11786,7 +11790,8 @@ async fn api_camera_latest_frame(
         }
     }
 
-    if let Some(frame_bytes) = state.latest_frames.read().await.get(&camera).cloned() {
+    let frame_bytes = state.latest_frames.read().await.get(&camera).cloned();
+    if let Some(frame_bytes) = frame_bytes {
         let ts = if metric_ts > 0.0 {
             metric_ts as u64
         } else {

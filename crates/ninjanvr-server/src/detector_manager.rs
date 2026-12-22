@@ -270,7 +270,7 @@ impl DetectorModelManager {
 
         let outcome = config_coordinator
             .commit_precompiled_detector_model(
-                &bundle,
+                bundle,
                 media_dir,
                 db_path,
                 &final_patch,

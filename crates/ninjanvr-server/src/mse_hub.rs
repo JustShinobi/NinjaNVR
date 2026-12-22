@@ -237,7 +237,7 @@ impl MseClientSubscription {
         stream: &str,
     ) -> Result<MseLivePacket, Option<MseGopBurst>> {
         if self.needs_resync {
-            let (fresh, fresh_rx) = hub.resync_after_lag(stream).await;
+            let (fresh, fresh_rx) = hub.resync_after_lag(stream, &self.active_clients).await;
             if let Some(rx) = fresh_rx {
                 self.rx = rx;
             } else {
@@ -262,7 +262,8 @@ impl MseClientSubscription {
                 Ok(pkt) => return Ok(pkt),
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     self.needs_resync = true;
-                    let (fresh, fresh_rx) = hub.resync_after_lag(stream).await;
+                    let (fresh, fresh_rx) =
+                        hub.resync_after_lag(stream, &self.active_clients).await;
                     if let Some(rx) = fresh_rx {
                         self.rx = rx;
                     } else {
@@ -317,32 +318,55 @@ impl MseStreamHub {
     }
 
     pub async fn ingest_upstream_text(&self, stream: &str, text: &str) {
+        self.ingest_text_for_session(stream, text, None).await;
+    }
+
+    async fn ingest_text_for_session(&self, stream: &str, text: &str, session_id: Option<u64>) {
         let stream_key = stream.trim();
         if !is_valid_stream_name(stream_key) {
             return;
         }
         let mut guard = self.caches.write().await;
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(stream_key);
+        if session_id.is_some_and(|id| session.is_none_or(|s| s.session_id != id)) {
+            return;
+        }
         Self::prune_stale_caches_locked(&mut guard, stream_key);
         let updated = guard
             .entry(stream_key.to_string())
             .or_default()
             .ingest_text(text);
-        if updated && let Some(sess) = self.sessions.read().await.get(stream_key) {
+        if updated && let Some(sess) = session {
             let _ = sess.tx.send(MseLivePacket::Codec(text.trim().to_string()));
         }
     }
 
     pub async fn ingest_upstream_binary(&self, stream: &str, bytes: Bytes) -> bool {
+        self.ingest_binary_for_session(stream, bytes, None).await
+    }
+
+    async fn ingest_binary_for_session(
+        &self,
+        stream: &str,
+        bytes: Bytes,
+        session_id: Option<u64>,
+    ) -> bool {
         let stream_key = stream.trim();
         if !is_valid_stream_name(stream_key) {
             return false;
         }
         let mut guard = self.caches.write().await;
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(stream_key);
+        if session_id.is_some_and(|id| session.is_none_or(|s| s.session_id != id)) {
+            return false;
+        }
         Self::prune_stale_caches_locked(&mut guard, stream_key);
         let cache = guard.entry(stream_key.to_string()).or_default();
         let (is_sync, pkt_opt) = cache.ingest_binary_with_seq(bytes);
         let burst_ready = cache.has_ready_burst();
-        if let Some(sess) = self.sessions.read().await.get(stream_key) {
+        if let Some(sess) = session {
             if let Some(pkt) = pkt_opt {
                 let _ = sess.tx.send(pkt);
             }
@@ -367,6 +391,7 @@ impl MseStreamHub {
     async fn resync_after_lag(
         &self,
         stream: &str,
+        active_clients: &Arc<AtomicUsize>,
     ) -> (
         Option<MseGopBurst>,
         Option<broadcast::Receiver<MseLivePacket>>,
@@ -377,11 +402,16 @@ impl MseStreamHub {
         }
         let caches = self.caches.read().await;
         let sessions = self.sessions.read().await;
+        let Some(session) = sessions
+            .get(stream_key)
+            .filter(|s| Arc::ptr_eq(&s.active_clients, active_clients))
+        else {
+            return (None, None);
+        };
         let burst = caches
             .get(stream_key)
             .and_then(|c| c.snapshot_fresh_burst(MAX_GOP_CACHE_AGE));
-        let rx = sessions.get(stream_key).map(|s| s.tx.subscribe());
-        (burst, rx)
+        (burst, Some(session.tx.subscribe()))
     }
 
     async fn ensure_upstream_session(
@@ -481,16 +511,14 @@ impl MseStreamHub {
             format!("{trimmed}_talk"),
             format!("{trimmed}_sub_talk"),
         ];
-        {
-            let mut caches = self.caches.write().await;
-            for key in &stream_keys {
-                caches.remove(key);
-            }
-        }
+        // Match the ingest lock order. No packet can land between clearing
+        // the GOP and retiring its producer.
+        let mut caches = self.caches.write().await;
         let mut sessions = self.sessions.write().await;
         for key in &stream_keys {
+            caches.remove(key);
             if let Some(removed) = sessions.remove(key) {
-                removed.cancel_notify.notify_waiters();
+                removed.cancel_notify.notify_one();
             }
         }
     }
@@ -573,6 +601,7 @@ impl MseStreamHub {
             .filter(|s| is_valid_stream_name(s))
             .collect();
         {
+            let mut caches = self.caches.write().await;
             let mut sessions = self.sessions.write().await;
             let mut stale = Vec::new();
             for (key, sess) in sessions.iter_mut() {
@@ -584,8 +613,9 @@ impl MseStreamHub {
                 }
             }
             for key in stale {
+                caches.remove(&key);
                 if let Some(removed) = sessions.remove(&key) {
-                    removed.cancel_notify.notify_waiters();
+                    removed.cancel_notify.notify_one();
                 }
             }
         }
@@ -598,10 +628,11 @@ impl MseStreamHub {
 
     /// Cancels all active upstream `go2rtc` MSE sessions and clears cached GOP bursts on shutdown.
     pub async fn shutdown(&self) {
-        self.caches.write().await.clear();
+        let mut caches = self.caches.write().await;
         let mut sessions = self.sessions.write().await;
+        caches.clear();
         for (_, sess) in sessions.drain() {
-            sess.cancel_notify.notify_waiters();
+            sess.cancel_notify.notify_one();
         }
     }
 
@@ -642,9 +673,10 @@ impl MseStreamHub {
         {
             let caches = self.caches.read().await;
             let sessions = self.sessions.read().await;
-            if let Some(fresh_rx) = sessions.get(stream_key).map(|s| s.tx.subscribe()) {
-                sub.rx = fresh_rx;
-            }
+            let session = sessions
+                .get(stream_key)
+                .filter(|s| Arc::ptr_eq(&s.active_clients, &sub.active_clients))?;
+            sub.rx = session.tx.subscribe();
             sub.burst = caches
                 .get(stream_key)
                 .and_then(|c| c.snapshot_fresh_burst(MAX_GOP_CACHE_AGE));
@@ -924,13 +956,15 @@ async fn run_upstream_worker(
                     match recv_step {
                         Ok(Some(Ok(TungMsg::Text(t)))) => {
                             consecutive_timeouts = 0;
-                            hub.ingest_upstream_text(&stream, t.as_str()).await;
+                            hub.ingest_text_for_session(&stream, t.as_str(), Some(session_id))
+                                .await;
                         }
                         Ok(Some(Ok(TungMsg::Binary(b)))) => {
                             consecutive_timeouts = 0;
                             received_media = true;
                             failed_cycles = 0;
-                            hub.ingest_upstream_binary(&stream, b).await;
+                            hub.ingest_binary_for_session(&stream, b, Some(session_id))
+                                .await;
                         }
                         Ok(Some(Ok(TungMsg::Ping(p)))) => {
                             consecutive_timeouts = 0;
@@ -1008,7 +1042,11 @@ async fn run_upstream_worker(
 
     {
         let mut caches = hub.caches.write().await;
-        if let Some(c) = caches.get(&stream)
+        let sessions = hub.sessions.read().await;
+        if sessions
+            .get(&stream)
+            .is_none_or(|s| s.session_id == session_id)
+            && let Some(c) = caches.get(&stream)
             && c.updated_at.elapsed() > MAX_GOP_CACHE_AGE
         {
             caches.remove(&stream);
@@ -1302,6 +1340,41 @@ mod tests {
         assert!(pkt_huge.is_none());
         assert_eq!(cache.gop_fragments.len(), 1);
         assert_eq!(cache.gop_fragments[0], gop1_i);
+    }
+
+    #[tokio::test]
+    async fn retired_worker_cannot_refill_cache_or_broadcast_to_replacement() {
+        let hub = MseStreamHub::new();
+        let stream = "yard_sub";
+        let base = "ws://127.0.0.1:9";
+        let (_, _, old_clients) = hub
+            .ensure_upstream_session(base, stream, false)
+            .await
+            .unwrap();
+        let old = hub.sessions.read().await[stream].session_id;
+        hub.invalidate_camera_streams("yard").await;
+        let codec = r#"{"type":"mse","value":"video/mp4; codecs=\"avc1.640029\""}"#;
+        hub.ingest_text_for_session(stream, codec, Some(old)).await;
+        assert!(!hub.caches.read().await.contains_key(stream));
+
+        let (_, mut rx, _) = hub
+            .ensure_upstream_session(base, stream, false)
+            .await
+            .unwrap();
+        hub.ingest_text_for_session(stream, codec, Some(old)).await;
+        hub.ingest_binary_for_session(stream, build_test_init_segment(), Some(old))
+            .await;
+        assert!(!hub.caches.read().await.contains_key(stream));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        let current = hub.sessions.read().await[stream].session_id;
+        hub.ingest_text_for_session(stream, codec, Some(current))
+            .await;
+        assert!(matches!(rx.try_recv(), Ok(MseLivePacket::Codec(_))));
+        assert!(hub.resync_after_lag(stream, &old_clients).await.1.is_none());
+        hub.shutdown().await;
     }
 
     #[tokio::test]

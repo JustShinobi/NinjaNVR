@@ -5349,6 +5349,21 @@ pub async fn build_mp4_export_with_privacy(
     .await
 }
 
+#[derive(Default)]
+struct ExportPublication {
+    cancelled: bool,
+    video_published: bool,
+    thumb_published: bool,
+}
+
+fn remove_export_file(path: &Path) {
+    if let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!("Failed to clean up export file {}: {err}", path.display());
+    }
+}
+
 /// Concatenates recording segments into a single MP4 export file with cold-tier support,
 /// external cancellation, and real-time FFmpeg progress callbacks.
 pub async fn build_mp4_export_with_progress(req: Mp4ExportRequest<'_>) -> Result<()> {
@@ -5356,7 +5371,7 @@ pub async fn build_mp4_export_with_progress(req: Mp4ExportRequest<'_>) -> Result
         db: NinjaDatabase,
         export_id: String,
         cancelled: Arc<AtomicBool>,
-        cancel_gate: Arc<std::sync::Mutex<bool>>,
+        cancel_gate: Arc<std::sync::Mutex<ExportPublication>>,
         disarmed: bool,
     }
     impl Drop for ExportCancelGuard {
@@ -5364,7 +5379,7 @@ pub async fn build_mp4_export_with_progress(req: Mp4ExportRequest<'_>) -> Result
             if !self.disarmed {
                 self.cancelled.store(true, Ordering::SeqCst);
                 let mut gate = self.cancel_gate.lock().unwrap_or_else(|e| e.into_inner());
-                *gate = true;
+                gate.cancelled = true;
                 if is_safe_identifier(&self.export_id) {
                     let _ = self.db.delete_export(&self.export_id);
                 }
@@ -5375,7 +5390,7 @@ pub async fn build_mp4_export_with_progress(req: Mp4ExportRequest<'_>) -> Result
     let cancelled = req
         .cancel_token
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    let cancel_gate = Arc::new(std::sync::Mutex::new(false));
+    let cancel_gate = Arc::new(std::sync::Mutex::new(ExportPublication::default()));
     let mut cancel_guard = ExportCancelGuard {
         db: req.db.clone(),
         export_id: req.export_id.to_string(),
@@ -5628,7 +5643,7 @@ async fn build_mp4_export_inner(
     include_audio: bool,
     privacy_mask: Option<&serde_json::Value>,
     cancelled: Arc<AtomicBool>,
-    cancel_gate: Arc<std::sync::Mutex<bool>>,
+    cancel_gate: Arc<std::sync::Mutex<ExportPublication>>,
     on_progress: Option<Arc<dyn Fn(f64) + Send + Sync>>,
 ) -> Result<()> {
     struct ExportTempGuard {
@@ -5638,7 +5653,7 @@ async fn build_mp4_export_inner(
         thumb_file: PathBuf,
         out_file: PathBuf,
         cancelled: Arc<AtomicBool>,
-        cancel_gate: Arc<std::sync::Mutex<bool>>,
+        cancel_gate: Arc<std::sync::Mutex<ExportPublication>>,
         disarmed: bool,
     }
     impl Drop for ExportTempGuard {
@@ -5648,14 +5663,16 @@ async fn build_mp4_export_inner(
             }
             let mut gate = self.cancel_gate.lock().unwrap_or_else(|e| e.into_inner());
             if !self.disarmed {
-                *gate = true;
+                gate.cancelled = true;
             }
-            let _ = std::fs::remove_file(&self.list_file);
-            let _ = std::fs::remove_file(&self.tmp_out_file);
-            let _ = std::fs::remove_file(&self.tmp_thumb_file);
-            if !self.disarmed {
-                let _ = std::fs::remove_file(&self.thumb_file);
-                let _ = std::fs::remove_file(&self.out_file);
+            remove_export_file(&self.list_file);
+            remove_export_file(&self.tmp_out_file);
+            remove_export_file(&self.tmp_thumb_file);
+            if !self.disarmed && gate.thumb_published {
+                remove_export_file(&self.thumb_file);
+            }
+            if !self.disarmed && gate.video_published {
+                remove_export_file(&self.out_file);
             }
         }
     }
@@ -5766,7 +5783,7 @@ async fn build_mp4_export_inner(
                 .any(|p| mp4_file_has_real_video_codec(p));
             {
                 let gate = cancel_gate_prep.lock().unwrap_or_else(|e| e.into_inner());
-                if *gate || cancel_prep.load(Ordering::SeqCst) {
+                if gate.cancelled || cancel_prep.load(Ordering::SeqCst) {
                     anyhow::bail!("export {exp_id_prep} cancelled");
                 }
                 let mut lf = create_new_file_nofollow(&list_file_prep)?;
@@ -5869,7 +5886,7 @@ async fn build_mp4_export_inner(
                 );
             }
             let gate = cancel_gate_v.lock().unwrap_or_else(|e| e.into_inner());
-            if *gate || cancel_v.load(Ordering::SeqCst) {
+            if gate.cancelled || cancel_v.load(Ordering::SeqCst) {
                 let _ = std::fs::remove_file(&tmp_out_v);
                 anyhow::bail!("export {exp_id_v} cancelled");
             }
@@ -5894,16 +5911,20 @@ async fn build_mp4_export_inner(
         let cancel_gate_share = cancel_gate.clone();
         let exp_id_share = export_id.to_string();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let gate = cancel_gate_share.lock().unwrap_or_else(|e| e.into_inner());
-            if *gate || cancel_share.load(Ordering::SeqCst) {
+            let mut gate = cancel_gate_share.lock().unwrap_or_else(|e| e.into_inner());
+            if gate.cancelled || cancel_share.load(Ordering::SeqCst) {
                 let _ = std::fs::remove_file(&tmp_out_share);
                 anyhow::bail!("export {exp_id_share} cancelled");
             }
             std::fs::rename(&tmp_out_share, &out_share)?;
+            gate.video_published = true;
             Ok(())
         })
         .await
         .context("share export rename task panicked")??;
+        if cancelled.load(Ordering::SeqCst) {
+            anyhow::bail!("export {export_id} cancelled");
+        }
         temp_guard.disarmed = true;
         return Ok(());
     }
@@ -6005,8 +6026,8 @@ async fn build_mp4_export_inner(
             None
         };
 
-        let gate = cancel_gate_fin.lock().unwrap_or_else(|e| e.into_inner());
-        if *gate || cancel_fin.load(Ordering::SeqCst) {
+        let mut gate = cancel_gate_fin.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.cancelled || cancel_fin.load(Ordering::SeqCst) {
             let _ = std::fs::remove_file(&tmp_out_fin);
             let _ = std::fs::remove_file(&tmp_thumb_fin);
             anyhow::bail!("export {exp_id_fin} cancelled");
@@ -6026,24 +6047,23 @@ async fn build_mp4_export_inner(
             }
         }
 
-        if let Err(err) = std::fs::rename(&tmp_thumb_fin, &thumb_fin) {
-            warn!(
-                "Failed to publish export thumbnail {}: {err}",
-                thumb_fin.display()
-            );
-            let _ = std::fs::remove_file(&tmp_out_fin);
-            let _ = std::fs::remove_file(&tmp_thumb_fin);
-            return Err(err.into());
+        if cancel_fin.load(Ordering::SeqCst) {
+            anyhow::bail!("export {exp_id_fin} cancelled");
         }
-        if let Err(err) = std::fs::rename(&tmp_out_fin, &out_fin) {
-            let _ = std::fs::remove_file(&thumb_fin);
-            let _ = std::fs::remove_file(&tmp_out_fin);
-            return Err(err.into());
+        std::fs::rename(&tmp_thumb_fin, &thumb_fin)?;
+        gate.thumb_published = true;
+        if cancel_fin.load(Ordering::SeqCst) {
+            anyhow::bail!("export {exp_id_fin} cancelled");
+        }
+        std::fs::rename(&tmp_out_fin, &out_fin)?;
+        gate.video_published = true;
+        if cancel_fin.load(Ordering::SeqCst) {
+            anyhow::bail!("export {exp_id_fin} cancelled");
         }
 
         let video_rel = format!("/media/ninjanvr/exports/{exp_id_fin}.mp4");
         let thumb_rel = format!("/media/ninjanvr/clips/{exp_id_fin}.webp");
-        if let Err(err) = db_fin.insert_export(&ninjanvr_db::ExportRow {
+        db_fin.insert_export(&ninjanvr_db::ExportRow {
             id: exp_id_fin.clone(),
             camera: cam_fin,
             name: name_fin,
@@ -6051,21 +6071,24 @@ async fn build_mp4_export_inner(
             video_path: video_rel,
             thumb_path: thumb_rel,
             in_progress: false,
-        }) {
-            let _ = std::fs::remove_file(&out_fin);
-            let _ = std::fs::remove_file(&thumb_fin);
-            return Err(err);
-        }
+        })?;
 
         Ok(())
     })
     .await
     .context("export publish task panicked")??;
 
-    temp_guard.disarmed = true;
-    if let Some(ref cb) = on_progress {
+    // A cooperative stop can arrive while the blocking publisher holds the
+    // gate or from the progress callback. Keep both rollback guards armed.
+    if !cancelled.load(Ordering::SeqCst)
+        && let Some(ref cb) = on_progress
+    {
         cb(1.0);
     }
+    if cancelled.load(Ordering::SeqCst) {
+        anyhow::bail!("export {export_id} cancelled");
+    }
+    temp_guard.disarmed = true;
     Ok(())
 }
 
@@ -8947,6 +8970,41 @@ cameras:
         .expect("cold-tier export must succeed when cold_dir is supplied");
 
         assert!(media_dir.join("exports/exp_cold_ok.mp4").exists());
+        for (id, stop_at) in [("stop_before_publish", 0.96), ("stop_after_publish", 1.0)] {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let signal = cancelled.clone();
+            let result = build_mp4_export_with_progress(Mp4ExportRequest {
+                db: &db,
+                media_dir: &media_dir,
+                cold_dir: Some(&cold_dir),
+                export_id: id,
+                camera: "front_door",
+                name: "Cancelled export",
+                start_time: 5000.0,
+                end_time: 5010.0,
+                include_audio: true,
+                privacy_mask: None,
+                cancel_token: Some(cancelled.clone()),
+                on_progress: Some(Arc::new(move |p| {
+                    if p >= stop_at {
+                        signal.store(true, Ordering::SeqCst);
+                    }
+                })),
+            })
+            .await;
+            assert!(cancelled.load(Ordering::SeqCst));
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
+            assert!(db.get_export_by_id(id).unwrap().is_none());
+            for dir in ["exports", "clips"] {
+                assert!(
+                    std::fs::read_dir(media_dir.join(dir))
+                        .unwrap()
+                        .all(|entry| {
+                            !entry.unwrap().file_name().to_string_lossy().contains(id)
+                        })
+                );
+            }
+        }
         let recorded_p = progress_vals.lock().unwrap().clone();
         assert!(
             recorded_p.last().copied() == Some(1.0),
