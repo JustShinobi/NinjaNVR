@@ -4,6 +4,7 @@
 
 mod catalog;
 mod publication;
+mod staging;
 pub use catalog::prune_missing_recordings;
 
 use std::collections::{HashMap, VecDeque};
@@ -2332,6 +2333,8 @@ pub struct RecordingEngine {
     audio_telemetry_sink: Option<AudioTelemetrySink>,
     storage_degraded: Arc<AtomicBool>,
     storage_error: Arc<std::sync::Mutex<Option<String>>>,
+    staging: Arc<staging::Registry>,
+    restart_pending: Arc<AtomicBool>,
     recorders: Arc<tokio::sync::Mutex<HashMap<String, SupervisedRecorderHandle>>>,
     reconcile_lock: Arc<tokio::sync::Mutex<()>>,
     bg_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -2381,6 +2384,8 @@ impl RecordingEngine {
             audio_telemetry_sink: None,
             storage_degraded,
             storage_error,
+            staging: Arc::default(),
+            restart_pending: Arc::default(),
             recorders: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             bg_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -2489,10 +2494,11 @@ impl RecordingEngine {
         }
     }
 
-    async fn stop_handles_gracefully(&self, handles: Vec<(String, SupervisedRecorderHandle)>) {
-        if handles.is_empty() {
-            return;
-        }
+    async fn stop_handles_gracefully(
+        &self,
+        handles: Vec<(String, SupervisedRecorderHandle)>,
+    ) -> std::collections::HashSet<String> {
+        let mut deferred = std::collections::HashSet::new();
         for (_, h) in &handles {
             h.stop_flag.store(true, Ordering::SeqCst);
             let pid = h.active_pid.load(Ordering::SeqCst);
@@ -2503,23 +2509,29 @@ impl RecordingEngine {
         }
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut stopped = Vec::new();
         for (camera, h) in handles {
             if let Err(err) = join_recorder(h.join_handle, deadline).await {
                 warn!("Deferring staging sweep for {camera}: {err}");
-                continue;
-            }
-            if h.active_pid.load(Ordering::SeqCst) != 0 {
+                deferred.insert(camera);
+            } else if h.active_pid.load(Ordering::SeqCst) != 0 {
                 warn!("Deferring staging sweep for {camera}: child exit unconfirmed");
-                continue;
+                deferred.insert(camera);
+            } else {
+                stopped.push((camera, h.spec.policy));
             }
-            let staging_dir = self
-                .media_dir
-                .join("recordings")
-                .join(".staging")
-                .join(&camera);
-            self.sweep_staging_dir(&camera, &staging_dir, &h.spec.policy)
+        }
+        // No filesystem or DB work may consume another recorder's join deadline.
+        for (camera, policy) in stopped {
+            let Some(lease) = self.staging.claim(&camera) else {
+                deferred.insert(camera);
+                continue;
+            };
+            let staging_dir = self.media_dir.join("recordings/.staging").join(&camera);
+            self.sweep_staging_dir(&camera, &staging_dir, &policy, &lease)
                 .await;
         }
+        deferred
     }
 
     /// Reconciles active supervised per-camera FFmpeg recorders against `self.config`:
@@ -2555,7 +2567,7 @@ impl RecordingEngine {
             removed
         };
 
-        self.stop_handles_gracefully(to_stop).await;
+        let deferred = self.stop_handles_gracefully(to_stop).await;
 
         if self.shutdown_flag.load(Ordering::SeqCst) {
             return;
@@ -2566,17 +2578,21 @@ impl RecordingEngine {
             return;
         }
         for (camera_name, spec) in desired {
-            // Stale handles were joined above. Only replace a worker here if
-            // it finished between the two map acquisitions.
-            if map
-                .get(&camera_name)
-                .is_some_and(|h| !h.join_handle.is_finished())
-            {
+            if map.contains_key(&camera_name) {
                 continue;
             }
+            if deferred.contains(&camera_name) {
+                self.restart_pending.store(true, Ordering::Release);
+                continue;
+            }
+            let Some(lease) = self.staging.claim(&camera_name) else {
+                self.restart_pending.store(true, Ordering::Release);
+                warn!("Deferring restart of {camera_name} until recorder and finalizers exit");
+                continue;
+            };
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop_notify = Arc::new(tokio::sync::Notify::new());
-            let active_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let active_pid = lease.pid.clone();
 
             let engine = self.clone();
             let cam_task = camera_name.clone();
@@ -2584,7 +2600,6 @@ impl RecordingEngine {
             let policy_task = spec.policy.clone();
             let stop_flag_task = Arc::clone(&stop_flag);
             let stop_notify_task = Arc::clone(&stop_notify);
-            let pid_task = Arc::clone(&active_pid);
 
             let join_handle = tokio::spawn(async move {
                 engine
@@ -2594,7 +2609,7 @@ impl RecordingEngine {
                         policy_task,
                         stop_flag_task,
                         stop_notify_task,
-                        pid_task,
+                        lease,
                     )
                     .await;
             });
@@ -2622,7 +2637,9 @@ impl RecordingEngine {
             let mut map = self.recorders.lock().await;
             map.drain().collect()
         };
-        self.stop_handles_gracefully(drained).await;
+        for camera in self.stop_handles_gracefully(drained).await {
+            warn!("Recorder {camera} deferred staging recovery until restart");
+        }
 
         let bg: Vec<tokio::task::JoinHandle<()>> = {
             let mut tasks = self.bg_tasks.lock().await;
@@ -2749,33 +2766,61 @@ impl RecordingEngine {
     async fn sweep_staging_dir(
         &self,
         camera: &str,
-        staging_dir: &Path,
+        dir: &Path,
         policy: &CameraRecordPolicy,
+        lease: &Arc<staging::Lease>,
     ) {
-        let staging_dir_buf = staging_dir.to_path_buf();
-        let staged = tokio::task::spawn_blocking(move || {
-            let mut paths = Vec::new();
-            for entry in std::fs::read_dir(staging_dir_buf)? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|e| e == "mp4") {
-                    paths.push(path);
-                }
-            }
-            paths.sort();
-            Ok::<_, std::io::Error>(paths)
-        })
-        .await;
-        let Ok(Ok(paths)) = staged else {
+        let dir = dir.to_path_buf();
+        let staged = lease
+            .blocking(move || staging::collect(&dir, SystemTime::now(), None))
+            .await;
+        let Ok(Ok(mut paths)) = staged else {
             warn!("Unable to scan staging directory for {camera}");
             return;
         };
-        for path in paths {
+        // Unknown durations must not starve a durable retry behind them.
+        paths.sort_by_key(|path| publication::retry_timing(path).is_none());
+        for path in paths.into_iter().take(staging::BATCH) {
             if let Err(err) = self
-                .finalize_closed_segment_at(camera, &path, None, None, policy)
+                .finalize_closed_segment_at(camera, &path, None, None, policy, lease)
                 .await
             {
                 warn!("Deferring staged segment for {camera}: {err:#}");
+                if err.is::<publication::InsertRejected>() {
+                    break;
+                }
             }
+        }
+    }
+
+    /// Enforce the budget even in an uninterrupted FFmpeg session. After a
+    /// successful close, retry at most one previously selected recording.
+    async fn trim_live_staging(
+        &self,
+        camera: &str,
+        dir: &Path,
+        policy: &CameraRecordPolicy,
+        lease: &Arc<staging::Lease>,
+        closed: staging::ClosedThrough,
+        finalized: &Result<()>,
+    ) {
+        let dir = dir.to_path_buf();
+        let scan = lease
+            .blocking(move || staging::collect(&dir, SystemTime::now(), Some(&closed)))
+            .await;
+        let Ok(Ok(paths)) = scan else {
+            warn!("Failed to enforce staging limits for {camera}");
+            return;
+        };
+        if finalized.is_ok()
+            && let Some(path) = paths
+                .iter()
+                .find(|p| publication::retry_timing(p).is_some())
+            && let Err(err) = self
+                .finalize_closed_segment_at(camera, path, None, None, policy, lease)
+                .await
+        {
+            warn!("Deferring retry for {camera}: {err:#}");
         }
     }
 
@@ -2786,7 +2831,7 @@ impl RecordingEngine {
         policy: CameraRecordPolicy,
         stop_flag: Arc<AtomicBool>,
         stop_notify: Arc<tokio::sync::Notify>,
-        active_pid: Arc<std::sync::atomic::AtomicU32>,
+        lease: Arc<staging::Lease>,
     ) {
         if !is_safe_identifier(&camera) {
             warn!("Refusing to start recorder for unsafe camera identifier: {camera}");
@@ -2823,7 +2868,11 @@ impl RecordingEngine {
                 }
                 continue;
             }
-            self.sweep_staging_dir(&camera, &staging_dir, &policy).await;
+            self.sweep_staging_dir(&camera, &staging_dir, &policy, &lease)
+                .await;
+            if stop_flag.load(Ordering::SeqCst) || self.shutdown_flag.load(Ordering::SeqCst) {
+                break;
+            }
 
             let session_start_epoch = unix_now_f64();
             let session_epoch_ms = (session_start_epoch * 1_000.0).round() as u64;
@@ -2867,29 +2916,17 @@ impl RecordingEngine {
 
             let session_started = tokio::time::Instant::now();
             let pid = child.id().unwrap_or(0);
-            active_pid.store(pid, Ordering::SeqCst);
-            if stop_flag.load(Ordering::SeqCst) || self.shutdown_flag.load(Ordering::SeqCst) {
-                if pid > 0 {
-                    Self::signal_recorder_sigterm(pid);
-                }
-                let exit = match tokio::time::timeout(
-                    std::time::Duration::from_millis(3500),
-                    child.wait(),
-                )
-                .await
-                {
-                    Ok(result) => result.map(|_| ()),
-                    Err(_) => child.kill().await,
-                };
-                if exit.is_ok() {
-                    active_pid.store(0, Ordering::SeqCst);
-                }
-                break;
+            lease.pid.store(pid, Ordering::SeqCst);
+            let stdout = child.stdout.take();
+            let (kill, mut exit) = staging::supervise(child, lease.pid.clone());
+            let mut stopping =
+                stop_flag.load(Ordering::SeqCst) || self.shutdown_flag.load(Ordering::SeqCst);
+            if stopping && pid > 0 && lease.pid.load(Ordering::SeqCst) == pid {
+                Self::signal_recorder_sigterm(pid);
             }
 
             info!("Started direct segment recorder for camera {camera} (PID: {pid})");
-            let mut stopping = false;
-            if let Some(stdout) = child.stdout.take() {
+            if let Some(stdout) = stdout {
                 let mut reader = BufReader::new(stdout).lines();
                 loop {
                     let line_opt = if stopping {
@@ -2907,14 +2944,14 @@ impl RecordingEngine {
                             res = reader.next_line() => res.ok().flatten(),
                             _ = stop_notify.notified() => {
                                 stopping = true;
-                                if pid > 0 {
+                                if pid > 0 && lease.pid.load(Ordering::SeqCst) == pid {
                                     Self::signal_recorder_sigterm(pid);
                                 }
                                 continue;
                             }
                             _ = self.shutdown_notify.notified() => {
                                 stopping = true;
-                                if pid > 0 {
+                                if pid > 0 && lease.pid.load(Ordering::SeqCst) == pid {
                                     Self::signal_recorder_sigterm(pid);
                                 }
                                 continue;
@@ -2944,17 +2981,35 @@ impl RecordingEngine {
                         };
                         let explicit_start = csv_start_off.map(|off| session_start_epoch + off);
                         let staged_path = staging_dir.join(seg_filename);
-                        if let Err(err) = self
+                        let finalized = self
                             .finalize_closed_segment_at(
                                 &camera,
                                 &staged_path,
                                 explicit_start,
                                 Some(seg_dur.max(0.5)),
                                 &policy,
+                                &lease,
                             )
-                            .await
-                        {
+                            .await;
+                        if let Err(err) = &finalized {
                             warn!("Failed to finalize segment for {camera}: {err:#}");
+                        }
+                        let prefix = format!("{camera}_{session_epoch_ms}_seg_");
+                        if let Some(sequence) = seg_filename
+                            .strip_prefix(&prefix)
+                            .and_then(|s| s.strip_suffix(".mp4"))
+                            .and_then(|s| s.parse().ok())
+                        {
+                            let closed = staging::ClosedThrough { prefix, sequence };
+                            self.trim_live_staging(
+                                &camera,
+                                &staging_dir,
+                                &policy,
+                                &lease,
+                                closed,
+                                &finalized,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -2964,26 +3019,24 @@ impl RecordingEngine {
                 || stop_flag.load(Ordering::SeqCst)
                 || self.shutdown_flag.load(Ordering::SeqCst)
             {
-                if pid > 0 {
+                if pid > 0 && lease.pid.load(Ordering::SeqCst) == pid {
                     Self::signal_recorder_sigterm(pid);
                 }
-                match tokio::time::timeout(std::time::Duration::from_millis(3500), child.wait())
-                    .await
+                match tokio::time::timeout(std::time::Duration::from_millis(3500), &mut exit).await
                 {
                     Ok(res) => res,
                     Err(_) => {
-                        let _ = child.kill().await;
-                        child.wait().await
+                        drop(kill);
+                        exit.await
                     }
                 }
             } else {
-                child.wait().await
+                exit.await
             };
-            if let Err(err) = status {
-                warn!("Unable to confirm recorder exit for {camera}: {err}");
+            if !matches!(status, Ok(Ok(_))) {
+                warn!("Unable to confirm recorder exit for {camera}: {status:?}");
                 break;
             }
-            active_pid.store(0, Ordering::SeqCst);
 
             if stopping
                 || stop_flag.load(Ordering::SeqCst)
@@ -3016,6 +3069,7 @@ impl RecordingEngine {
         explicit_start_time: Option<f64>,
         csv_duration: Option<f64>,
         policy: &CameraRecordPolicy,
+        lease: &Arc<staging::Lease>,
     ) -> Result<()> {
         if !is_safe_identifier(camera) {
             anyhow::bail!("unsafe camera identifier: {camera}");
@@ -3031,7 +3085,7 @@ impl RecordingEngine {
         };
 
         struct StagedSegmentProbe {
-            size_bytes: u64,
+            metadata: std::fs::Metadata,
             duration: f64,
             start_time: f64,
             end_time: f64,
@@ -3053,8 +3107,8 @@ impl RecordingEngine {
         let cam_probe = camera.to_string();
         let audio_probe_enabled = policy.audio_probe_enabled && prel_ledger_dbfs == 0;
         let ffmpeg_bin_probe = self.ffmpeg_bin.clone();
-        let probe_res =
-            tokio::task::spawn_blocking(move || -> Result<Option<StagedSegmentProbe>> {
+        let probe_res = lease
+            .blocking(move || -> Result<Option<StagedSegmentProbe>> {
                 let meta = match std::fs::symlink_metadata(&staged_probe_path) {
                     Ok(m) => m,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -3073,7 +3127,7 @@ impl RecordingEngine {
                         staged_probe_path.display()
                     );
                 }
-                let size_bytes = meta.len();
+
                 let Some(duration) =
                     staged_duration(&staged_probe_path, csv_duration, probe_segment_duration)?
                 else {
@@ -3097,7 +3151,7 @@ impl RecordingEngine {
                     Some(&ffmpeg_bin_probe),
                 );
                 Ok(Some(StagedSegmentProbe {
-                    size_bytes,
+                    metadata: meta,
                     duration,
                     start_time,
                     end_time,
@@ -3108,7 +3162,7 @@ impl RecordingEngine {
             .context("staged segment probe task panicked")??;
 
         let Some(StagedSegmentProbe {
-            size_bytes,
+            metadata,
             duration,
             start_time,
             end_time,
@@ -3165,7 +3219,7 @@ impl RecordingEngine {
         let cam_commit = camera.to_string();
         let continuous_substream = policy.continuous_substream;
 
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        lease.blocking(move || -> Result<()> {
             if !should_keep {
                 std::fs::remove_file(&staged_commit_path)?;
                 return Ok(());
@@ -3187,15 +3241,20 @@ impl RecordingEngine {
             std::fs::create_dir_all(&target_dir)?;
 
             let mut final_disk_path = target_dir.join(&file_name);
-            if final_disk_path.try_exists()? {
+            if publication::occupied(&final_disk_path)? {
                 file_name = format!("{}-{}.mp4", dt.format("%M.%S"), &random_suffix()[..4]);
                 final_disk_path = target_dir.join(&file_name);
             }
 
             let db_canonical_path =
                 format!("/media/ninjanvr/recordings/{date_dir}/{hour_dir}/{cam_commit}/{file_name}");
-            let seg_size_mb = ((size_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
-            let id = format!("{:.1}-{}", start_time, random_suffix());
+            let seg_size_mb = ((metadata.len() as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
+            let pending = publication::Pending::prepare(&staged_commit_path, &metadata, start_time, duration)?;
+            let id = pending.id.clone();
+            if retry.is_some() && db_ref.recording_exists(&id, &cam_commit).context(publication::InsertRejected)? {
+                pending.finish()?;
+                return Ok(());
+            }
 
             let row = RecordingRow {
                 id: id.clone(),
@@ -3211,7 +3270,7 @@ impl RecordingEngine {
                 regions,
                 motion_heatmap: None,
             };
-            publication::publish(&db_ref, &staged_commit_path, &final_disk_path, &row)?;
+            pending.publish(&db_ref, &final_disk_path, &row)?;
 
             // Emit dedicated acoustic event and ReviewSegment when audio exceeds threshold
             if let Some(audio_label) = acoustic_trigger {
@@ -3314,6 +3373,9 @@ impl RecordingEngine {
             if self.shutdown_flag.load(Ordering::SeqCst) {
                 break;
             }
+            if self.restart_pending.swap(false, Ordering::AcqRel) {
+                self.reconcile().await;
+            }
             let expire_interval = self.run_retention_pass_once(unix_now_f64()).await;
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(expire_interval)) => {}
@@ -3327,6 +3389,14 @@ impl RecordingEngine {
     /// configured `expire_interval` in seconds.
     pub async fn run_retention_pass_once(&self, now: f64) -> u64 {
         let recordings_root = self.media_dir.join("recordings");
+        let staging_root = recordings_root.join(".staging");
+        let staging = self.staging.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || staging.trim_idle(&staging_root)).await,
+            Ok(Ok(()))
+        ) {
+            warn!("Could not enforce idle staging limits before retention");
+        }
         let ffmpeg_bin = resolve_ffmpeg_bin();
         struct CameraRetentionEntry {
             camera: String,
@@ -6824,6 +6894,7 @@ mod tests {
     fn staged_probe_preserves_io_failures_and_unknown_duration_but_removes_truncation() -> Result<()>
     {
         let path = std::env::temp_dir().join(format!("probe-{}.mp4", random_suffix()));
+        let _cleanup = TempPathGuard(path.clone());
         let bytes = b"\x00\x00\x00\x08moov";
         std::fs::write(&path, bytes)?;
         let result = staged_duration(&path, None, |_| {
@@ -6871,9 +6942,10 @@ mod tests {
         bytes.resize(2048, 0);
         std::fs::write(&staged, &bytes)?;
         db.execute_batch("CREATE TRIGGER reject_segment BEFORE INSERT ON recordings BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;")?;
+        let lease = engine.staging.claim("cam").unwrap();
         let start = 1_700_000_012.25;
         let err = engine
-            .finalize_closed_segment_at("cam", &staged, Some(start), Some(9.0), &policy)
+            .finalize_closed_segment_at("cam", &staged, Some(start), Some(9.0), &policy, &lease)
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("injected insert failure"));
@@ -6887,9 +6959,16 @@ mod tests {
         assert_eq!(std::fs::read(&pending)?, bytes);
         db.execute_batch("DROP TRIGGER reject_segment")?;
         policy.keep_continuous = false;
-        for _ in 0..2 {
-            engine.sweep_staging_dir("cam", &staging, &policy).await;
-        }
+        engine
+            .sweep_staging_dir("cam", &staging, &policy, &lease)
+            .await;
+        assert!(!pending.exists());
+        // Simulate a crash or a failed unlink + rename after a committed INSERT.
+        std::fs::write(&pending, &bytes)?;
+        engine
+            .sweep_staging_dir("cam", &staging, &policy, &lease)
+            .await;
+        assert_eq!(std::fs::read_dir(&destination)?.count(), 1);
         let rows = db.query_recordings("cam", start - 1.0, start + 15.0)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].start_time, start);
@@ -6961,7 +7040,12 @@ mod tests {
         };
 
         engine
-            .sweep_staging_dir("front_door", &staging_dir, &policy)
+            .sweep_staging_dir(
+                "front_door",
+                &staging_dir,
+                &policy,
+                &engine.staging.claim("front_door").unwrap(),
+            )
             .await;
 
         assert!(!staged_valid.exists());

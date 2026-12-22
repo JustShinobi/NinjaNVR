@@ -60,13 +60,19 @@ pub(super) fn confirmed_missing(media: &Path, cold: Option<&Path>, db_path: &str
     if !safe_relative_mp4(relative) || !missing_leaf(&hot, relative) {
         return false;
     }
-    // Legacy hot paths may still resolve on either layout of the cold tier.
-    // These alternative directories need never have existed.
+    // A newly created/empty mount point is not evidence of an online archive.
+    // Require a populated segment directory on at least one supported layout.
     cold.is_none_or(|root| {
-        readable_directory(root)
-            && [root.join(relative), root.join("recordings").join(relative)]
-                .iter()
-                .all(|candidate| matches!(fs::symlink_metadata(candidate), Err(e) if e.kind() == ErrorKind::NotFound))
+        let layouts = [relative.to_path_buf(), Path::new("recordings").join(relative)];
+        layouts.iter().all(|rel| matches!(fs::symlink_metadata(root.join(rel)), Err(e) if e.kind() == ErrorKind::NotFound))
+            && layouts.iter().any(|rel| {
+                missing_leaf(root, rel)
+                    && rel.parent().is_some_and(|parent| {
+                        fs::read_dir(root.join(parent)).is_ok_and(|mut entries| {
+                            matches!(entries.next(), Some(Ok(_)))
+                        })
+                    })
+            })
     })
 }
 
@@ -145,6 +151,11 @@ mod tests {
         assert_eq!(db.query_recordings("cam", 900.0, 1100.0)?.len(), 3);
         fs::remove_file(hot.join("cam"))?;
         fs::create_dir(hot.join("cam"))?;
+        fs::remove_dir(&cold)?;
+        // Migration creates cold_dir even when its volume is absent.
+        assert_eq!(migrate_hot_segments_to_cold(&db, &root, &cold, 2000.0)?, 0);
+        assert_eq!(prune()?, 0);
+        assert_eq!(db.query_recordings("cam", 900.0, 1100.0)?.len(), 3);
         fs::write(hot.join("cam/present.mp4"), b"segment")?;
         fs::remove_dir(&cold)?;
         assert_eq!(prune()?, 0);

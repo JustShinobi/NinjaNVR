@@ -7111,6 +7111,15 @@ impl NinjaDatabase {
         Ok(summary)
     }
 
+    /// A leftover staging name can outlive a successful insert or tier migration.
+    pub fn recording_exists(&self, id: &str, camera: &str) -> Result<bool> {
+        Ok(self.read_conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM recordings WHERE id = ?1 AND camera = ?2)",
+            params![id, camera],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn insert_recording(&self, rec: &RecordingRow) -> Result<()> {
         let conn = self.lock_conn();
         let hm_str = rec
