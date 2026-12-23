@@ -35,6 +35,16 @@ fn missing_leaf(root: &Path, relative: &Path) -> bool {
         && matches!(fs::symlink_metadata(root.join(relative)), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
+// An empty segment directory may be a mount point left behind by an offline
+// archive, even when migration already stored the absolute cold path.
+fn missing_cold_leaf(root: &Path, relative: &Path) -> bool {
+    missing_leaf(root, relative)
+        && relative.parent().is_some_and(|parent| {
+            fs::read_dir(root.join(parent))
+                .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
+        })
+}
+
 fn safe_relative_mp4(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
         && path.components().all(|part| {
@@ -48,7 +58,7 @@ pub(super) fn confirmed_missing(media: &Path, cold: Option<&Path>, db_path: &str
     if let Some(root) = cold
         && let Ok(relative) = path.strip_prefix(root)
     {
-        return safe_relative_mp4(relative) && missing_leaf(root, relative);
+        return safe_relative_mp4(relative) && missing_cold_leaf(root, relative);
     }
     let Some(relative) = strip_media_root(db_path)
         .and_then(|p| p.strip_prefix("recordings/"))
@@ -60,19 +70,11 @@ pub(super) fn confirmed_missing(media: &Path, cold: Option<&Path>, db_path: &str
     if !safe_relative_mp4(relative) || !missing_leaf(&hot, relative) {
         return false;
     }
-    // A newly created/empty mount point is not evidence of an online archive.
     // Require a populated segment directory on at least one supported layout.
     cold.is_none_or(|root| {
         let layouts = [relative.to_path_buf(), Path::new("recordings").join(relative)];
         layouts.iter().all(|rel| matches!(fs::symlink_metadata(root.join(rel)), Err(e) if e.kind() == ErrorKind::NotFound))
-            && layouts.iter().any(|rel| {
-                missing_leaf(root, rel)
-                    && rel.parent().is_some_and(|parent| {
-                        fs::read_dir(root.join(parent)).is_ok_and(|mut entries| {
-                            matches!(entries.next(), Some(Ok(_)))
-                        })
-                    })
-            })
+            && layouts.iter().any(|rel| missing_cold_leaf(root, rel))
     })
 }
 
@@ -125,6 +127,36 @@ mod tests {
         let rows = db.query_recordings("cam", 900.0, 1100.0)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].path, cold.join("cam/moved.mp4").to_string_lossy());
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn migrated_recording_survives_an_empty_cold_mount_point() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("cold-mount-{}", random_suffix()));
+        let cold = root.join("cold");
+        fs::create_dir_all(root.join("recordings/cam"))?;
+        let db = NinjaDatabase::open(root.join("catalog.db"))?;
+        db.insert_recording(&recording("moved"))?;
+        fs::write(root.join("recordings/cam/moved.mp4"), b"segment")?;
+        assert_eq!(migrate_hot_segments_to_cold(&db, &root, &cold, 2000.0)?, 1);
+        let prune = || prune_missing_recordings(&db, &root, Some(&cold));
+        let seq = db.recordings_vod_invalidation_seq();
+
+        // Simulate a disconnected volume with its directory structure still visible.
+        let offline = root.join("offline");
+        fs::rename(&cold, &offline)?;
+        fs::create_dir_all(cold.join("cam"))?;
+        assert_eq!(prune()?, 0);
+        assert_eq!(db.recordings_vod_invalidation_seq(), seq);
+        assert_eq!(db.query_recordings("cam", 900.0, 1100.0)?.len(), 1);
+
+        fs::remove_dir_all(&cold)?;
+        fs::rename(offline, &cold)?;
+        assert_eq!(prune()?, 0);
+        fs::rename(cold.join("cam/moved.mp4"), cold.join("cam/other.mp4"))?;
+        assert_eq!(prune()?, 1);
         drop(db);
         fs::remove_dir_all(root)?;
         Ok(())
