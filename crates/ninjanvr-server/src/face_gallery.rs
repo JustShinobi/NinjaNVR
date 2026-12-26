@@ -110,7 +110,20 @@ pub fn norm_box_to_pixel_bbox(
     fw: u32,
     fh: u32,
 ) -> Option<ninjanvr_vision::BoundingBox> {
-    if fw == 0 || fh == 0 || raw.iter().all(|&v| v <= 0.0) {
+    norm_box_to_pixel_bbox_in_crop(ev, raw, fw, fh, None)
+}
+
+/// Projects a full-frame normalized event bounding box (`[x, y, w, h]` or `[x1, y1, x2, y2]`)
+/// into pixel coordinates of an image whose full-frame normalized sub-region is `norm_crop_xywh`
+/// (`None` for full-frame images). Returns `None` when the box does not intersect the crop.
+pub fn norm_box_to_pixel_bbox_in_crop(
+    ev: &Value,
+    raw: [f64; 4],
+    fw: u32,
+    fh: u32,
+    norm_crop_xywh: Option<[f64; 4]>,
+) -> Option<ninjanvr_vision::BoundingBox> {
+    if fw == 0 || fh == 0 || !raw.iter().all(|v| v.is_finite()) || raw.iter().all(|&v| v <= 0.0) {
         return None;
     }
     let use_xywh = event_uses_xywh_norm_boxes(ev) || !(raw[2] > raw[0] && raw[3] > raw[1]);
@@ -127,12 +140,27 @@ pub fn norm_box_to_pixel_bbox(
         let y1 = raw[1].max(raw[3]).clamp(0.0, 1.0);
         (x0, y0, x1, y1)
     };
-    let x_min = (xmin_n * (fw as f64)).round().clamp(0.0, (fw - 1) as f64) as u32;
-    let y_min = (ymin_n * (fh as f64)).round().clamp(0.0, (fh - 1) as f64) as u32;
-    let x_max = (xmax_n * (fw as f64))
+    let (lx0, ly0, lx1, ly1) = match norm_crop_xywh {
+        Some([rx, ry, rw, rh])
+            if crate::media_redaction::is_valid_norm_crop_xywh([rx, ry, rw, rh]) =>
+        {
+            let x0 = ((xmin_n - rx) / rw).clamp(0.0, 1.0);
+            let y0 = ((ymin_n - ry) / rh).clamp(0.0, 1.0);
+            let x1 = ((xmax_n - rx) / rw).clamp(0.0, 1.0);
+            let y1 = ((ymax_n - ry) / rh).clamp(0.0, 1.0);
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            (x0, y0, x1, y1)
+        }
+        _ => (xmin_n, ymin_n, xmax_n, ymax_n),
+    };
+    let x_min = (lx0 * (fw as f64)).round().clamp(0.0, (fw - 1) as f64) as u32;
+    let y_min = (ly0 * (fh as f64)).round().clamp(0.0, (fh - 1) as f64) as u32;
+    let x_max = (lx1 * (fw as f64))
         .round()
         .clamp((x_min + 1) as f64, fw as f64) as u32;
-    let y_max = (ymax_n * (fh as f64))
+    let y_max = (ly1 * (fh as f64))
         .round()
         .clamp((y_min + 1) as f64, fh as f64) as u32;
     Some(ninjanvr_vision::BoundingBox::new(
@@ -143,6 +171,17 @@ pub fn norm_box_to_pixel_bbox(
 /// Extracts and encodes a 112x112 JPEG face square from `raw_image_bytes` using the event's
 /// primary person box and optional `data.face_box` override.
 pub fn crop_event_face_square_from_bytes(ev: &Value, raw_image_bytes: &[u8]) -> Option<Vec<u8>> {
+    crop_event_face_square_from_bytes_in_crop(ev, raw_image_bytes, None)
+}
+
+/// Extracts and encodes a 112x112 JPEG face square from `raw_image_bytes` whose full-frame
+/// normalized region is `norm_crop_xywh` (`None` for full-frame snapshots), remapping full-frame
+/// person and `data.face_box` coordinates into the cropped thumbnail's local coordinate frame.
+pub fn crop_event_face_square_from_bytes_in_crop(
+    ev: &Value,
+    raw_image_bytes: &[u8],
+    norm_crop_xywh: Option<[f64; 4]>,
+) -> Option<Vec<u8>> {
     let raw_box = extract_event_box_array(ev);
     if raw_box.iter().all(|&v| v <= 0.0) {
         return None;
@@ -150,7 +189,7 @@ pub fn crop_event_face_square_from_bytes(ev: &Value, raw_image_bytes: &[u8]) -> 
     let rgb = decode_bounded_snapshot_rgb(raw_image_bytes)?;
     let fw = rgb.width();
     let fh = rgb.height();
-    let person_bbox = norm_box_to_pixel_bbox(ev, raw_box, fw, fh)?;
+    let person_bbox = norm_box_to_pixel_bbox_in_crop(ev, raw_box, fw, fh, norm_crop_xywh)?;
     let face_attr_bbox = ev["data"]["face_box"]
         .as_array()
         .filter(|a| a.len() >= 4)
@@ -162,7 +201,7 @@ pub fn crop_event_face_square_from_bytes(ev: &Value, raw_image_bytes: &[u8]) -> 
                 a[3].as_f64()?,
             ])
         })
-        .and_then(|fb| norm_box_to_pixel_bbox(ev, fb, fw, fh));
+        .and_then(|fb| norm_box_to_pixel_bbox_in_crop(ev, fb, fw, fh, norm_crop_xywh));
     let crop_box = ninjanvr_infer::resolve_face_crop_bbox(person_bbox, face_attr_bbox, fw, fh, 1)
         .unwrap_or(person_bbox);
     let square = crate::pipeline::crop_and_scale_rgb_square(&rgb, crop_box, 112);
@@ -237,47 +276,53 @@ pub fn load_event_face_image_from_db_sync(
     }
     let clips_dir = media_dir.join("clips");
     if let Ok(Some(ev)) = db.get_event(event_id) {
-        let cam_opt = ev["camera"].as_str().filter(|c| is_safe_id(c));
-        let priv_policy = cam_opt.and_then(|cam| privacy_policies.get(cam));
-        if let Some(cam) = cam_opt {
-            for (candidate, is_jpeg) in [
-                (
-                    clips_dir.join(format!("{cam}-{event_id}-clean.webp")),
-                    false,
-                ),
-                (clips_dir.join(format!("{event_id}-clean.jpg")), true),
-                (clips_dir.join(format!("{cam}-{event_id}.webp")), false),
-                (clips_dir.join(format!("{event_id}.jpg")), true),
-            ] {
-                if let Some(safe_p) = ensure_clips_artifact_path(media_dir, &candidate)
-                    && let Some(bytes) =
-                        read_bounded_non_symlink_bytes_sync(&safe_p, MAX_DATASET_SAMPLE_FILE_BYTES)
-                    && !bytes.is_empty()
-                {
-                    let out = match priv_policy {
-                        Some(policy) => {
-                            MediaDeliveryGate::redact_image_bytes_with_policy(
-                                &bytes, policy, is_jpeg,
-                            )
-                            .0
-                        }
-                        None => bytes,
-                    };
-                    return Some(crop_event_face_square_from_bytes(&ev, &out).unwrap_or(out));
-                }
+        let raw_cam_opt = ev["camera"].as_str();
+        let priv_policy = raw_cam_opt.and_then(|cam| privacy_policies.get(cam));
+        let mut candidates = Vec::with_capacity(4);
+        if let Some(cam) = raw_cam_opt.filter(|c| is_safe_id(c)) {
+            candidates.push((
+                clips_dir.join(format!("{cam}-{event_id}-clean.webp")),
+                false,
+            ));
+            candidates.push((clips_dir.join(format!("{event_id}-clean.jpg")), true));
+            candidates.push((clips_dir.join(format!("{cam}-{event_id}.webp")), false));
+            candidates.push((clips_dir.join(format!("{event_id}.jpg")), true));
+        } else {
+            candidates.push((clips_dir.join(format!("{event_id}-clean.jpg")), true));
+            candidates.push((clips_dir.join(format!("{event_id}.jpg")), true));
+        }
+        for (candidate, is_jpeg) in candidates {
+            if let Some(safe_p) = ensure_clips_artifact_path(media_dir, &candidate)
+                && let Some(bytes) =
+                    read_bounded_non_symlink_bytes_sync(&safe_p, MAX_DATASET_SAMPLE_FILE_BYTES)
+                && !bytes.is_empty()
+            {
+                let out = match priv_policy {
+                    Some(policy) => {
+                        MediaDeliveryGate::redact_image_bytes_with_policy(&bytes, policy, is_jpeg).0
+                    }
+                    None => bytes,
+                };
+                return Some(crop_event_face_square_from_bytes(&ev, &out).unwrap_or(out));
             }
         }
         if let Some(thumb_b64) = ev["thumbnail"].as_str()
             && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(thumb_b64.trim())
             && !decoded.is_empty()
         {
+            let crop_xywh = crate::media_redaction::extract_event_crop_xywh(&ev);
             let out = match priv_policy {
                 Some(policy) => {
-                    MediaDeliveryGate::redact_image_bytes_with_policy(&decoded, policy, false).0
+                    MediaDeliveryGate::redact_image_bytes_with_policy_and_crop(
+                        &decoded, policy, crop_xywh, false,
+                    )
+                    .0
                 }
                 None => decoded,
             };
-            return Some(crop_event_face_square_from_bytes(&ev, &out).unwrap_or(out));
+            return Some(
+                crop_event_face_square_from_bytes_in_crop(&ev, &out, crop_xywh).unwrap_or(out),
+            );
         }
     }
     None
@@ -1663,6 +1708,135 @@ cameras:
             db.get_event("ev_manual").unwrap().unwrap()["sub_label"].as_str(),
             Some("Mallory")
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cropped_thumbnail_fallback_projects_privacy_mask_and_face_box_into_region() {
+        let nonce: u64 = rand::random();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ninjanvr_face_crop_mask_test_{nonce:016x}"));
+        let media_dir = tmp_dir.join("media");
+        std::fs::create_dir_all(media_dir.join("clips")).unwrap();
+        let db = NinjaDatabase::open(tmp_dir.join("ninjanvr.db")).unwrap();
+
+        // 1. Remapping full-frame box + face_box into a cropped thumbnail's data.region
+        //    Thumbnail covers full-frame [0.5..1.0, 0.5..1.0].
+        //    face_box [0.75, 0.55, 0.20, 0.20] (xywh) sits in the crop's top-right quadrant
+        //    [0.50..0.90, 0.10..0.50], which is pure green in make_quadrant_test_image(100, 100).
+        //    Without crop remapping, full-frame coords would land in the bottom-right yellow quadrant!
+        let quad_thumb = encode_image_webp(&make_quadrant_test_image(100, 100)).unwrap();
+        let cropped_ev = json!({
+            "box": [0.55, 0.52, 0.42, 0.44],
+            "data": {
+                "region": [0.5, 0.5, 0.5, 0.5],
+                "box": [0.55, 0.52, 0.42, 0.44],
+                "face_box": [0.75, 0.55, 0.20, 0.20]
+            }
+        });
+        let cropped_face = crop_event_face_square_from_bytes_in_crop(
+            &cropped_ev,
+            &quad_thumb,
+            Some([0.5, 0.5, 0.5, 0.5]),
+        )
+        .expect("cropped thumbnail face extraction should succeed");
+        let decoded_face = decode_bounded_snapshot_rgb(&cropped_face).unwrap();
+        assert_eq!(decoded_face.dimensions(), (112, 112));
+        let center_px = decoded_face.get_pixel(56, 56);
+        assert!(
+            center_px[1] > 150 && center_px[0] < 80 && center_px[2] < 80,
+            "expected green top-right crop quadrant pixel, got {center_px:?}"
+        );
+
+        // 2. Privacy mask projection on thumbnail-only event (no disk snapshot):
+        //    front_door mask "160,90,480,270" on 640x360 => normalized [0.25..0.75, 0.25..0.75].
+        //    With data.region = [0.5, 0.5, 0.5, 0.5], the mask covers crop-local [0.0..0.5, 0.0..0.5].
+        //    face_box [0.55, 0.55, 0.40, 0.40] => crop-local [0.10..0.90, 0.10..0.90], so its
+        //    top-left quadrant (inside [0.10..0.50, 0.10..0.50]) MUST be redacted while its
+        //    bottom-right quadrant (outside [0.50..0.90, 0.50..0.90]) remains bright.
+        let cfg_yaml = r#"
+cameras:
+  front_door:
+    enabled: true
+    detect:
+      width: 640
+      height: 360
+    privacy_mask: "160,90,480,270"
+  "Front Door":
+    enabled: true
+    detect:
+      width: 640
+      height: 360
+    privacy_mask: "160,90,480,270"
+  broken_cam:
+    enabled: true
+    detect:
+      width: 640
+      height: 360
+    privacy_mask: ["invalid_polygon"]
+"#;
+        let cfg = ninjanvr_config::NinjaConfig::from_yaml_str(cfg_yaml, PathBuf::new()).unwrap();
+        let policies = MediaDeliveryGate::configured_camera_policies(&cfg);
+
+        let bright_thumb = encode_image_webp(&RgbImage::from_pixel(100, 100, Rgb([235, 235, 235])))
+            .expect("bright webp should encode");
+        let bright_thumb_b64 = base64::engine::general_purpose::STANDARD.encode(&bright_thumb);
+        for (ev_id, cam) in [
+            ("ev_thumb_mask_1", "front_door"),
+            ("ev_thumb_space_cam", "Front Door"),
+            ("ev_thumb_broken_1", "broken_cam"),
+        ] {
+            db.upsert_event(&EventDto {
+                id: ev_id.to_string(),
+                camera: cam.to_string(),
+                label: "person".to_string(),
+                zones: json!([]),
+                start_time: 1_700_000_000.0,
+                end_time: Some(1_700_000_005.0),
+                has_clip: false,
+                has_snapshot: false,
+                plus_id: None,
+                retain_indefinitely: false,
+                sub_label: None,
+                top_score: Some(0.92),
+                false_positive: Some(false),
+                box_coords: Some(json!([0.52, 0.52, 0.44, 0.44])),
+                data: json!({
+                    "region": [0.5, 0.5, 0.5, 0.5],
+                    "box": [0.52, 0.52, 0.44, 0.44],
+                    "face_box": [0.55, 0.55, 0.40, 0.40]
+                }),
+                thumbnail: Some(bright_thumb_b64.clone()),
+                area: None,
+                ratio: None,
+                score: Some(0.92),
+                stationary: false,
+            })
+            .unwrap();
+        }
+
+        for ev_id in ["ev_thumb_mask_1", "ev_thumb_space_cam"] {
+            let face_bytes = load_event_face_image_from_db_sync(&db, &media_dir, &policies, ev_id)
+                .expect("thumbnail fallback should produce redacted face crop");
+            let face_rgb = decode_bounded_snapshot_rgb(&face_bytes).unwrap();
+            assert_eq!(face_rgb.dimensions(), (112, 112));
+            assert!(
+                face_rgb.get_pixel(10, 10)[0] < 30 && face_rgb.get_pixel(30, 30)[0] < 30,
+                "{ev_id}: top-left of cropped face intersects [0.25..0.75] privacy mask and must be redacted"
+            );
+            assert!(
+                face_rgb.get_pixel(90, 90)[0] > 200,
+                "{ev_id}: bottom-right of cropped face lies outside privacy mask and must remain visible"
+            );
+        }
+
+        let broken_bytes =
+            load_event_face_image_from_db_sync(&db, &media_dir, &policies, "ev_thumb_broken_1")
+                .expect("malformed privacy mask must fail closed to dark image");
+        let broken_rgb = decode_bounded_snapshot_rgb(&broken_bytes).unwrap();
+        assert!(broken_rgb.get_pixel(10, 10)[0] < 30);
+        assert!(broken_rgb.get_pixel(90, 90)[0] < 30);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

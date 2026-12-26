@@ -2253,3 +2253,635 @@ async fn r3_p3b_cycle3_json_thumbnail_privacy_rbac_genai_two_step_zip_and_subdir
     srv_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn cropped_event_thumbnail_privacy_mask_projection_across_endpoints_genai_and_dataset() {
+    let (tmp_dir, state, app, admin_bearer, _scoped_admin_bearer, scoped_op_bearer) =
+        setup_phase3b_test_env().await;
+
+    // Mock local Ollama server that captures the exact base64 image sent by Vision AI calls.
+    let captured_ai_image = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let captured_for_srv = captured_ai_image.clone();
+    let mock_ollama = axum::Router::new().route(
+        "/api/generate",
+        axum::routing::post(move |axum::Json(payload): axum::Json<Value>| {
+            let cap = captured_for_srv.clone();
+            async move {
+                if let Some(img_b64) = payload["images"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                {
+                    *cap.lock().unwrap() = Some(img_b64.to_string());
+                }
+                axum::Json(json!({
+                    "response": "{\"is_true_positive\": true, \"confidence\": 0.94, \"reason\": \"Verified person\", \"detections\": [{\"label\": \"person\", \"bbox\": [0.1, 0.1, 0.8, 0.9], \"score\": 0.94}]}"
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ollama_addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_ollama).await;
+    });
+
+    // Configure detect 640x360 with mask "160,90,480,270" => normalized [0.25..0.75, 0.25..0.75].
+    // For an event cropped to data.region [0.5, 0.5, 0.5, 0.5], the privacy mask covers crop-local
+    // [0.0..0.5, 0.0..0.5] (including corner (10, 10)!) and leaves [0.5..1.0, 0.5..1.0] visible
+    // (including (60, 60), which full-frame redaction would wrongly black out!).
+    {
+        let mut cfg = state.config.write().await;
+        let fd = cfg.cameras.get_mut("front_door").unwrap();
+        fd.detect.width = 640;
+        fd.detect.height = 360;
+        fd.privacy_mask = json!("160,90,480,270");
+        let space_cam = fd.clone();
+        cfg.cameras.insert("Front Door".to_string(), space_cam);
+        cfg.genai.enabled = true;
+        cfg.genai.provider = "ollama".to_string();
+        cfg.genai.model = "qwen2.5vl:7b".to_string();
+        cfg.genai.base_url = Some(format!("http://{ollama_addr}"));
+    }
+
+    let bright_crop = image::RgbImage::from_pixel(100, 100, image::Rgb([235, 235, 235]));
+    let bright_crop_webp = ninjanvr_vision::encode_image_webp(&bright_crop).unwrap();
+    let bright_crop_b64 = base64::engine::general_purpose::STANDARD.encode(&bright_crop_webp);
+
+    for (ev_id, cam) in [
+        ("ev_crop_mask_1", "front_door"),
+        ("ev_crop_space_cam", "Front Door"),
+    ] {
+        state
+            .db
+            .upsert_event(&EventDto {
+                id: ev_id.to_string(),
+                camera: cam.to_string(),
+                label: "person".to_string(),
+                zones: json!([]),
+                start_time: 8_000.0,
+                end_time: Some(8_005.0),
+                has_clip: false,
+                has_snapshot: false,
+                plus_id: None,
+                retain_indefinitely: false,
+                sub_label: None,
+                top_score: Some(0.91),
+                false_positive: Some(false),
+                box_coords: Some(json!([0.55, 0.55, 0.35, 0.40])),
+                data: json!({
+                    "region": [0.5, 0.5, 0.5, 0.5],
+                    "box": [0.55, 0.55, 0.35, 0.40]
+                }),
+                thumbnail: Some(bright_crop_b64.clone()),
+                area: Some(2000),
+                ratio: Some(1.0),
+                score: Some(0.91),
+                stationary: false,
+            })
+            .unwrap();
+    }
+
+    // Legacy full-frame event with `box` disjoint from the privacy mask and WITHOUT `data.region`
+    state
+        .db
+        .upsert_event(&EventDto {
+            id: "ev_legacy_full_box".to_string(),
+            camera: "front_door".to_string(),
+            label: "person".to_string(),
+            zones: json!([]),
+            start_time: 8_010.0,
+            end_time: Some(8_015.0),
+            has_clip: false,
+            has_snapshot: false,
+            plus_id: None,
+            retain_indefinitely: false,
+            sub_label: None,
+            top_score: Some(0.91),
+            false_positive: Some(false),
+            box_coords: Some(json!([0.76, 0.76, 0.20, 0.20])),
+            data: json!({ "box": [0.76, 0.76, 0.20, 0.20] }),
+            thumbnail: Some(bright_crop_b64.clone()),
+            area: Some(2000),
+            ratio: Some(1.0),
+            score: Some(0.91),
+            stationary: false,
+        })
+        .unwrap();
+
+    let assert_crop_projected_mask = |label: &str, bytes: &[u8]| {
+        let rgb = image::load_from_memory(bytes)
+            .unwrap_or_else(|e| panic!("{label}: failed to decode image: {e}"))
+            .to_rgb8();
+        assert_eq!(rgb.dimensions(), (100, 100), "{label}: dimensions mismatch");
+        assert!(
+            rgb.get_pixel(10, 10)[0] < 30 && rgb.get_pixel(25, 25)[0] < 30,
+            "{label}: top-left quadrant of [0.5..1.0] crop intersects [0.25..0.75] mask and must be redacted (got (10,10)={:?}, (25,25)={:?})",
+            rgb.get_pixel(10, 10),
+            rgb.get_pixel(25, 25)
+        );
+        assert!(
+            rgb.get_pixel(60, 60)[0] > 200 && rgb.get_pixel(80, 80)[0] > 200,
+            "{label}: bottom-right quadrant of [0.5..1.0] crop lies outside mask and must remain visible (got (60,60)={:?}, (80,80)={:?})",
+            rgb.get_pixel(60, 60),
+            rgb.get_pixel(80, 80)
+        );
+    };
+
+    // 1. All four event thumbnail/snapshot fallback HTTP routes must project privacy_mask into
+    //    data.region for both standard and space-containing camera names.
+    for (uri, bearer) in [
+        (
+            "/api/events/ev_crop_mask_1/thumbnail.webp",
+            &scoped_op_bearer,
+        ),
+        (
+            "/api/events/ev_crop_mask_1/thumbnail.jpg",
+            &scoped_op_bearer,
+        ),
+        ("/api/events/ev_crop_mask_1/snapshot.jpg", &scoped_op_bearer),
+        (
+            "/api/events/ev_crop_mask_1/snapshot-clean.webp",
+            &scoped_op_bearer,
+        ),
+        (
+            "/api/events/ev_crop_space_cam/thumbnail.webp",
+            &admin_bearer,
+        ),
+        ("/api/events/ev_crop_space_cam/thumbnail.jpg", &admin_bearer),
+        ("/api/events/ev_crop_space_cam/snapshot.jpg", &admin_bearer),
+        (
+            "/api/events/ev_crop_space_cam/snapshot-clean.webp",
+            &admin_bearer,
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri} must return 200 OK");
+        let body = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
+        assert_crop_projected_mask(uri, &body);
+    }
+
+    // 1b. Legacy full-frame event without data.region (even with box populated) must apply the
+    //     privacy mask in full-frame coordinates so masked center pixels are never leaked.
+    let legacy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/events/ev_legacy_full_box/thumbnail.webp")
+                .header(header::AUTHORIZATION, &scoped_op_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status(), StatusCode::OK);
+    let legacy_rgb =
+        image::load_from_memory(&to_bytes(legacy_resp.into_body(), 256 * 1024).await.unwrap())
+            .unwrap()
+            .to_rgb8();
+    assert!(
+        legacy_rgb.get_pixel(50, 50)[0] < 30,
+        "full-frame event without data.region must redact full-frame mask center [0.25..0.75]"
+    );
+    assert!(
+        legacy_rgb.get_pixel(10, 10)[0] > 200,
+        "full-frame event corner outside [0.25..0.75] must remain visible"
+    );
+
+    // 2. Vision AI verification fallback to ev["thumbnail"] must send a crop-projected redacted image
+    let verify_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/events/ev_crop_mask_1/verify-ai")
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_resp.status(), StatusCode::OK);
+    let ai_b64 = captured_ai_image
+        .lock()
+        .unwrap()
+        .take()
+        .expect("mock Ollama endpoint must receive an image payload");
+    let ai_bytes = base64::engine::general_purpose::STANDARD
+        .decode(ai_b64)
+        .unwrap();
+    assert_crop_projected_mask("verify-ai thumbnail fallback", &ai_bytes);
+
+    // 3. Dataset sample created from cropped ev["thumbnail"]:
+    //    - persists crop-redacted image + .crop_xywh sidecar in dataset/
+    //    - does NOT mirror sub-frame crop into clips/dataset/ (static media returns 404)
+    //    - projects YOLO annotations into crop-local [0..1] space
+    //    - repeated reads of image.webp & export.zip WITHOUT removing disk files keep (60, 60) visible
+    let created = ninjanvr_server::dataset_catalog::create_dataset_sample_from_event_with_config(
+        Some(&state.config),
+        &state.db,
+        &state.media_dir,
+        "ev_crop_mask_1",
+        "true_positive",
+        None,
+    )
+    .await
+    .unwrap();
+    let ds_primary = state.media_dir.join("dataset/ds_ev_crop_mask_1.webp");
+    let ds_sidecar = state.media_dir.join("dataset/.ds_ev_crop_mask_1.crop_xywh");
+    let ds_mirror = state.media_dir.join("clips/dataset/ds_ev_crop_mask_1.webp");
+    assert!(ds_primary.is_file(), "primary dataset sample must exist");
+    assert!(
+        ds_sidecar.is_file(),
+        "crop sidecar must exist for thumbnail-sourced sample"
+    );
+    assert!(
+        !ds_mirror.exists(),
+        "sub-frame cropped dataset sample must never be mirrored into clips/dataset/"
+    );
+    assert_crop_projected_mask(
+        "persisted dataset/ds_ev_crop_mask_1.webp",
+        &std::fs::read(&ds_primary).unwrap(),
+    );
+
+    assert_eq!(created.annotations.len(), 1);
+    let ann = &created.annotations[0];
+    assert!(
+        (ann.cx - 0.45).abs() < 1e-4,
+        "expected crop-projected cx=0.45, got {}",
+        ann.cx
+    );
+    assert!(
+        (ann.cy - 0.50).abs() < 1e-4,
+        "expected crop-projected cy=0.50, got {}",
+        ann.cy
+    );
+    assert!(
+        (ann.w - 0.70).abs() < 1e-4,
+        "expected crop-projected w=0.70, got {}",
+        ann.w
+    );
+    assert!(
+        (ann.h - 0.80).abs() < 1e-4,
+        "expected crop-projected h=0.80, got {}",
+        ann.h
+    );
+
+    let clip_static_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/clips/dataset/ds_ev_crop_mask_1.webp")
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clip_static_resp.status(), StatusCode::NOT_FOUND);
+
+    // Read persisted sample WITHOUT deleting disk files (verifies crop_xywh is preserved on disk hit)
+    let persisted_img_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/dataset/samples/{}/image.webp", created.id))
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(persisted_img_resp.status(), StatusCode::OK);
+    assert_crop_projected_mask(
+        "persisted GET /api/dataset/samples/{id}/image.webp",
+        &to_bytes(persisted_img_resp.into_body(), 256 * 1024)
+            .await
+            .unwrap(),
+    );
+
+    let persisted_zip_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/dataset/export.zip")
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(persisted_zip_resp.status(), StatusCode::OK);
+    let persisted_entries = parse_zip_archive(
+        &to_bytes(persisted_zip_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let persisted_zip_img = persisted_entries
+        .get(&format!("images/{}/{}.webp", created.split, created.id))
+        .expect("persisted export.zip must contain ds_ev_crop_mask_1.webp");
+    assert_crop_projected_mask("persisted GET /api/dataset/export.zip", persisted_zip_img);
+
+    // 4. Post-hoc privacy_mask added AFTER creating a thumbnail-sourced dataset sample:
+    //    WITHOUT removing disk files, image.webp, export.zip, auto-annotate, and in-place
+    //    redact_dataset_sample_file_if_masked must all apply crop-projected redaction.
+    {
+        let mut cfg = state.config.write().await;
+        cfg.cameras.get_mut("front_door").unwrap().privacy_mask = Value::Null;
+    }
+    state
+        .db
+        .upsert_event(&EventDto {
+            id: "ev_crop_posthoc".to_string(),
+            camera: "front_door".to_string(),
+            label: "person".to_string(),
+            zones: json!([]),
+            start_time: 8_020.0,
+            end_time: Some(8_025.0),
+            has_clip: false,
+            has_snapshot: false,
+            plus_id: None,
+            retain_indefinitely: false,
+            sub_label: None,
+            top_score: Some(0.91),
+            false_positive: Some(false),
+            box_coords: Some(json!([0.55, 0.55, 0.35, 0.40])),
+            data: json!({
+                "region": [0.5, 0.5, 0.5, 0.5],
+                "box": [0.55, 0.55, 0.35, 0.40]
+            }),
+            thumbnail: Some(bright_crop_b64),
+            area: Some(2000),
+            ratio: Some(1.0),
+            score: Some(0.91),
+            stationary: false,
+        })
+        .unwrap();
+    let posthoc_sample =
+        ninjanvr_server::dataset_catalog::create_dataset_sample_from_event_with_config(
+            Some(&state.config),
+            &state.db,
+            &state.media_dir,
+            "ev_crop_posthoc",
+            "true_positive",
+            None,
+        )
+        .await
+        .unwrap();
+    // Enable privacy_mask AFTER unredacted cropped sample was persisted on disk
+    {
+        let mut cfg = state.config.write().await;
+        cfg.cameras.get_mut("front_door").unwrap().privacy_mask = json!("160,90,480,270");
+    }
+
+    let posthoc_img_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/dataset/samples/{}/image.webp",
+                    posthoc_sample.id
+                ))
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(posthoc_img_resp.status(), StatusCode::OK);
+    assert_crop_projected_mask(
+        "post-hoc GET /api/dataset/samples/{id}/image.webp",
+        &to_bytes(posthoc_img_resp.into_body(), 256 * 1024)
+            .await
+            .unwrap(),
+    );
+
+    let posthoc_zip_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/dataset/export.zip")
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(posthoc_zip_resp.status(), StatusCode::OK);
+    let posthoc_entries = parse_zip_archive(
+        &to_bytes(posthoc_zip_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let posthoc_zip_img = posthoc_entries
+        .get(&format!(
+            "images/{}/{}.webp",
+            posthoc_sample.split, posthoc_sample.id
+        ))
+        .expect("post-hoc export.zip must contain ds_ev_crop_posthoc.webp");
+    assert_crop_projected_mask("post-hoc GET /api/dataset/export.zip", posthoc_zip_img);
+
+    let auto_ann_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/dataset/samples/{}/auto-annotate",
+                    posthoc_sample.id
+                ))
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_ann_resp.status(), StatusCode::OK);
+    let auto_ann_b64 = captured_ai_image
+        .lock()
+        .unwrap()
+        .take()
+        .expect("auto-annotate must send redacted image to Vision AI");
+    assert_crop_projected_mask(
+        "post-hoc auto-annotate Vision AI payload",
+        &base64::engine::general_purpose::STANDARD
+            .decode(auto_ann_b64)
+            .unwrap(),
+    );
+
+    ninjanvr_server::dataset_catalog::redact_dataset_sample_file_if_masked(
+        &state.config,
+        &state.media_dir,
+        &posthoc_sample,
+    )
+    .await;
+    assert_crop_projected_mask(
+        "post-hoc redact_dataset_sample_file_if_masked on disk",
+        &std::fs::read(state.media_dir.join("dataset/ds_ev_crop_posthoc.webp")).unwrap(),
+    );
+    assert!(
+        !state
+            .media_dir
+            .join("clips/dataset/ds_ev_crop_posthoc.webp")
+            .exists(),
+        "redact_dataset_sample_file_if_masked must never mirror sub-frame crop to clips/dataset/"
+    );
+
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/dataset/samples/{}", posthoc_sample.id))
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    assert!(
+        !state
+            .media_dir
+            .join("dataset/ds_ev_crop_posthoc.webp")
+            .exists()
+    );
+    assert!(
+        !state
+            .media_dir
+            .join("dataset/.ds_ev_crop_posthoc.crop_xywh")
+            .exists(),
+        "DELETE /api/dataset/samples/{{id}} must also clean up .crop_xywh sidecar"
+    );
+
+    // 5. Ephemeral wipe of persisted dataset files recovers from ev["thumbnail"], recreates
+    //    .crop_xywh, skips clips/dataset mirror, and preserves crop-projected redaction.
+    let _ = std::fs::remove_file(&ds_primary);
+    let _ = std::fs::remove_file(&ds_sidecar);
+
+    let zip_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/dataset/export.zip")
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zip_resp.status(), StatusCode::OK);
+    let zip_bytes = to_bytes(zip_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let entries = parse_zip_archive(&zip_bytes).unwrap();
+    let zip_img = entries
+        .get(&format!("images/{}/{}.webp", created.split, created.id))
+        .expect("exported zip must contain ds_ev_crop_mask_1.webp");
+    assert_crop_projected_mask(
+        "wiped GET /api/dataset/export.zip thumbnail fallback",
+        zip_img,
+    );
+
+    let img_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/dataset/samples/{}/image.webp", created.id))
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_resp.status(), StatusCode::OK);
+    let img_bytes = to_bytes(img_resp.into_body(), 256 * 1024).await.unwrap();
+    assert_crop_projected_mask(
+        "wiped GET /api/dataset/samples/{id}/image.webp thumbnail fallback",
+        &img_bytes,
+    );
+    assert!(
+        ds_sidecar.is_file(),
+        "recovery write must recreate .crop_xywh sidecar"
+    );
+    assert!(
+        !ds_mirror.exists(),
+        "recovery write must not mirror sub-frame crop to clips/dataset/"
+    );
+
+    // 5b. Corrupt .crop_xywh sidecar on a privacy-masked camera must fail closed (never fall back
+    //     to full-frame redaction on an unknown sub-frame crop)
+    std::fs::write(&ds_sidecar, b"{corrupt_crop_json").unwrap();
+    let corrupt_img_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/dataset/samples/{}/image.webp", created.id))
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(corrupt_img_resp.status(), StatusCode::OK);
+    let corrupt_rgb = image::load_from_memory(
+        &to_bytes(corrupt_img_resp.into_body(), 256 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+    .to_rgb8();
+    assert!(
+        corrupt_rgb.get_pixel(10, 10)[0] < 30 && corrupt_rgb.get_pixel(32, 18)[0] < 30,
+        "corrupt .crop_xywh sidecar must fail closed to matte-dark placeholder"
+    );
+
+    // 6. Malformed privacy_mask must still fail closed on both standard and spaced camera names
+    {
+        let mut cfg = state.config.write().await;
+        cfg.cameras.get_mut("front_door").unwrap().privacy_mask = json!(["not_a_polygon"]);
+        cfg.cameras.get_mut("Front Door").unwrap().privacy_mask = json!(["not_a_polygon"]);
+    }
+    for (uri, bearer) in [
+        (
+            "/api/events/ev_crop_mask_1/thumbnail.webp",
+            &scoped_op_bearer,
+        ),
+        (
+            "/api/events/ev_crop_space_cam/thumbnail.webp",
+            &admin_bearer,
+        ),
+    ] {
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::OK);
+        let bad_bytes = to_bytes(bad_resp.into_body(), 256 * 1024).await.unwrap();
+        let bad_rgb = image::load_from_memory(&bad_bytes).unwrap().to_rgb8();
+        assert!(bad_rgb.get_pixel(10, 10)[0] < 30, "{uri} must fail closed");
+        assert!(bad_rgb.get_pixel(32, 18)[0] < 30, "{uri} must fail closed");
+    }
+
+    srv_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
