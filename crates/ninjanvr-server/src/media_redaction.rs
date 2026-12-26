@@ -59,47 +59,41 @@ fn encode_dark_placeholder(prefer_jpeg: bool) -> (Vec<u8>, &'static str) {
     }
 }
 
-fn extract_event_crop_xywh(ev: &Value) -> Option<[f64; 4]> {
-    let parse4 = |v: &Value| -> Option<[f64; 4]> {
-        let arr = v.as_array()?;
-        if arr.len() < 4 {
-            return None;
-        }
-        let coords = [
-            arr[0].as_f64()?,
-            arr[1].as_f64()?,
-            arr[2].as_f64()?,
-            arr[3].as_f64()?,
-        ];
-        if !coords.iter().all(|x| x.is_finite()) || coords.iter().all(|&x| x <= 0.0) {
-            return None;
-        }
-        Some(coords)
-    };
-
-    if let Some([rx, ry, rw, rh]) = parse4(&ev["data"]["region"])
+/// Returns `true` when `crop` is a valid normalized `[x, y, w, h]` full-frame sub-region,
+/// matching [`PrivacyMaskPolicy::redact_rgb_crop`]'s bounds check.
+pub(crate) fn is_valid_norm_crop_xywh(crop: [f64; 4]) -> bool {
+    let [rx, ry, rw, rh] = crop;
+    crop.iter().all(|v| v.is_finite())
         && (0.0..1.0).contains(&rx)
         && (0.0..1.0).contains(&ry)
         && rw >= 0.005
         && rh >= 0.005
         && rx + rw <= 1.001
         && ry + rh <= 1.001
-    {
-        return Some([rx, ry, rw.min(1.0 - rx), rh.min(1.0 - ry)]);
-    }
+}
 
-    if let Some([a, b, c, d]) = parse4(&ev["data"]["box"]).or_else(|| parse4(&ev["box"]))
-        && (0.0..1.0).contains(&a)
-        && (0.0..1.0).contains(&b)
-    {
-        if c >= 0.005 && d >= 0.005 && a + c <= 1.001 && b + d <= 1.001 {
-            return Some([a, b, c.min(1.0 - a), d.min(1.0 - b)]);
-        }
-        if c <= 1.001 && d <= 1.001 && c > a + 0.005 && d > b + 0.005 {
-            return Some([a, b, (c - a).min(1.0 - a), (d - b).min(1.0 - b)]);
-        }
+/// Extracts the normalized `[x, y, w, h]` full-frame crop region for a cropped event `thumbnail`
+/// from `ev["data"]["region"]`, or `None` when no valid region metadata is present.
+///
+/// The vision pipeline only crops `ev["thumbnail"]` to `trk.region` (`ev["data"]["region"]`),
+/// never to `ev["box"]`; legacy or synthetic events without `data.region` carry full-frame
+/// thumbnails and must fall back to full-frame redaction.
+pub(crate) fn extract_event_crop_xywh(ev: &Value) -> Option<[f64; 4]> {
+    let arr = ev["data"]["region"].as_array()?;
+    if arr.len() < 4 {
+        return None;
     }
-    None
+    let coords = [
+        arr[0].as_f64()?,
+        arr[1].as_f64()?,
+        arr[2].as_f64()?,
+        arr[3].as_f64()?,
+    ];
+    if !is_valid_norm_crop_xywh(coords) {
+        return None;
+    }
+    let [rx, ry, rw, rh] = coords;
+    Some([rx, ry, rw.min(1.0 - rx), rh.min(1.0 - ry)])
 }
 
 /// `AppState`-owned gate enforcing camera [`PrivacyMaskPolicy`] across snapshots, thumbnails,
@@ -267,6 +261,18 @@ impl MediaDeliveryGate {
         policy: PrivacyMaskPolicy,
         prefer_jpeg: bool,
     ) -> (Vec<u8>, &'static str) {
+        Self::redact_image_bytes_with_policy_and_crop_async(raw_bytes, policy, None, prefer_jpeg)
+            .await
+    }
+
+    /// Asynchronous `spawn_blocking` wrapper around
+    /// [`Self::redact_image_bytes_with_policy_and_crop`].
+    pub async fn redact_image_bytes_with_policy_and_crop_async(
+        raw_bytes: Vec<u8>,
+        policy: PrivacyMaskPolicy,
+        norm_crop_xywh: Option<[f64; 4]>,
+        prefer_jpeg: bool,
+    ) -> (Vec<u8>, &'static str) {
         let default_mime = if prefer_jpeg {
             "image/jpeg"
         } else {
@@ -276,7 +282,12 @@ impl MediaDeliveryGate {
             return (raw_bytes, default_mime);
         }
         tokio::task::spawn_blocking(move || {
-            Self::redact_image_bytes_with_policy(&raw_bytes, &policy, prefer_jpeg)
+            Self::redact_image_bytes_with_policy_and_crop(
+                &raw_bytes,
+                &policy,
+                norm_crop_xywh,
+                prefer_jpeg,
+            )
         })
         .await
         .unwrap_or_else(|_| encode_dark_placeholder(prefer_jpeg))
@@ -531,5 +542,63 @@ cameras:
             dec_fallback.get_pixel(50, 50)[0] < 30,
             "event without region metadata must fall back to full-frame mask application"
         );
+
+        // 4b. Legacy full-frame event with `box` but WITHOUT `data.region` must NOT treat `box`
+        //     as a thumbnail crop (otherwise a mask disjoint from `box` would leak unredacted!)
+        let mut legacy_with_box = vec![serde_json::json!({
+            "id": "ev_legacy_box_only",
+            "camera": "front_door",
+            "thumbnail": crop_b64,
+            "box": [0.76, 0.76, 0.20, 0.20],
+            "data": { "box": [0.76, 0.76, 0.20, 0.20] }
+        })];
+        assert!(
+            extract_event_crop_xywh(&legacy_with_box[0]).is_none(),
+            "extract_event_crop_xywh must ignore box when data.region is absent"
+        );
+        gate.redact_event_slice_thumbnails(&mut legacy_with_box)
+            .await;
+        let dec_legacy = decode_bounded_snapshot_rgb(
+            &base64::engine::general_purpose::STANDARD
+                .decode(legacy_with_box[0]["thumbnail"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            dec_legacy.get_pixel(50, 50)[0] < 30,
+            "full-frame thumbnail without data.region must redact the full-frame mask center [0.25..0.75]"
+        );
+        assert!(
+            dec_legacy.get_pixel(10, 10)[0] > 200,
+            "full-frame thumbnail corner outside [0.25..0.75] must remain visible"
+        );
+
+        // 5. Async policy+crop wrapper projects mask into crop and fails closed on invalid masks
+        let crop_webp = ninjanvr_vision::encode_image_webp(&crop_bright).unwrap();
+        let front_policy = gate.camera_mask_policy("front_door").await;
+        let (async_crop_bytes, async_mime) =
+            MediaDeliveryGate::redact_image_bytes_with_policy_and_crop_async(
+                crop_webp.clone(),
+                front_policy,
+                Some([0.5, 0.5, 0.5, 0.5]),
+                true,
+            )
+            .await;
+        assert_eq!(async_mime, "image/jpeg");
+        let async_crop_rgb = decode_bounded_snapshot_rgb(&async_crop_bytes).unwrap();
+        assert!(async_crop_rgb.get_pixel(10, 10)[0] < 30);
+        assert!(async_crop_rgb.get_pixel(80, 80)[0] > 200);
+
+        let broken_policy = gate.camera_mask_policy("broken_cam").await;
+        let (broken_bytes, _) = MediaDeliveryGate::redact_image_bytes_with_policy_and_crop_async(
+            crop_webp,
+            broken_policy,
+            Some([0.5, 0.5, 0.5, 0.5]),
+            false,
+        )
+        .await;
+        let broken_rgb = decode_bounded_snapshot_rgb(&broken_bytes).unwrap();
+        assert!(broken_rgb.get_pixel(10, 10)[0] < 30);
+        assert!(broken_rgb.get_pixel(50, 25)[0] < 30);
     }
 }
