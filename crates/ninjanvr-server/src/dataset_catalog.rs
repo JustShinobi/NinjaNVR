@@ -35,11 +35,9 @@ use tokio::sync::{RwLock, Semaphore};
 use tracing::warn;
 
 use crate::{
-    AppState, atomic_write_within_media_subdir, caller_can_mutate, camera_privacy_mask_value,
-    decode_bounded_snapshot_rgb, effective_caller_allowed_cameras, ensure_clips_artifact_path,
-    ensure_dataset_sample_path, has_active_privacy_mask, is_safe_id,
-    read_bounded_non_symlink_bytes, read_bounded_non_symlink_bytes_sync,
-    redact_image_bytes_with_privacy_mask, redact_image_bytes_with_privacy_mask_async,
+    AppState, atomic_write_within_media_subdir, caller_can_mutate, decode_bounded_snapshot_rgb,
+    effective_caller_allowed_cameras, ensure_clips_artifact_path, ensure_dataset_sample_path,
+    is_safe_id, read_bounded_non_symlink_bytes, read_bounded_non_symlink_bytes_sync,
     verify_cookie_csrf_origin,
 };
 
@@ -1526,6 +1524,128 @@ pub fn write_redacted_sample_webp(
     Ok(primary_path)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DatasetCropSidecar {
+    /// No `.{sample_id}.crop_xywh` sidecar exists on disk (full-frame image).
+    Absent,
+    /// Valid normalized `[x, y, w, h]` sub-region for a thumbnail-sourced dataset sample.
+    Valid([f64; 4]),
+    /// Sidecar exists on disk (or cannot be safely stat'd) but is a symlink, oversized,
+    /// corrupt JSON, or out-of-bounds; must fail closed when a camera privacy mask is configured.
+    InvalidFailClosed,
+}
+
+impl DatasetCropSidecar {
+    fn as_crop(self) -> Option<[f64; 4]> {
+        match self {
+            Self::Valid(crop) => Some(crop),
+            Self::Absent | Self::InvalidFailClosed => None,
+        }
+    }
+
+    fn effective_policy(self, policy: &PrivacyMaskPolicy) -> PrivacyMaskPolicy {
+        if self == Self::InvalidFailClosed && policy.is_configured() {
+            PrivacyMaskPolicy::InvalidFailClosed("invalid_dataset_crop_sidecar")
+        } else {
+            policy.clone()
+        }
+    }
+}
+
+fn dataset_sample_crop_sidecar_name(sample_id: &str) -> String {
+    format!(".{sample_id}.crop_xywh")
+}
+
+fn read_dataset_sample_crop_sidecar_sync(media_dir: &Path, sample_id: &str) -> DatasetCropSidecar {
+    if !is_safe_id(sample_id) {
+        return DatasetCropSidecar::Absent;
+    }
+    let Some(dataset_dir) =
+        crate::media_fs::ensure_path_within_media_dir(media_dir, &media_dir.join("dataset"))
+    else {
+        return DatasetCropSidecar::Absent;
+    };
+    let sidecar_path = dataset_dir.join(dataset_sample_crop_sidecar_name(sample_id));
+    match std::fs::symlink_metadata(&sidecar_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return DatasetCropSidecar::Absent;
+        }
+        Err(_) => return DatasetCropSidecar::InvalidFailClosed,
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return DatasetCropSidecar::InvalidFailClosed;
+        }
+        Ok(_) => {}
+    }
+    let Some(raw) = crate::media_fs::read_non_symlink_string(&sidecar_path) else {
+        return DatasetCropSidecar::InvalidFailClosed;
+    };
+    let Ok(crop) = serde_json::from_str::<[f64; 4]>(raw.trim()) else {
+        return DatasetCropSidecar::InvalidFailClosed;
+    };
+    if !crate::media_redaction::is_valid_norm_crop_xywh(crop) {
+        return DatasetCropSidecar::InvalidFailClosed;
+    }
+    let [rx, ry, rw, rh] = crop;
+    DatasetCropSidecar::Valid([rx, ry, rw.min(1.0 - rx), rh.min(1.0 - ry)])
+}
+
+async fn read_dataset_sample_crop_sidecar(media_dir: &Path, sample_id: &str) -> DatasetCropSidecar {
+    if !is_safe_id(sample_id) {
+        return DatasetCropSidecar::Absent;
+    }
+    let media_dir_owned = media_dir.to_path_buf();
+    let sample_id_owned = sample_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        read_dataset_sample_crop_sidecar_sync(&media_dir_owned, &sample_id_owned)
+    })
+    .await
+    .unwrap_or(DatasetCropSidecar::InvalidFailClosed)
+}
+
+fn remove_clips_dataset_mirror_sync(media_dir: &Path, filename: &str) {
+    if let Some(clips_dataset_dir) = crate::media_fs::ensure_path_within_media_dir(
+        media_dir,
+        &media_dir.join("clips").join("dataset"),
+    ) {
+        crate::media_fs::remove_non_symlink_dir_child(&clips_dataset_dir, filename);
+    }
+}
+
+/// Persists (or clears) the sub-frame crop sidecar `.{sample_id}.crop_xywh` inside
+/// `media_dir/dataset/` and enforces mirror hygiene: sub-frame cropped samples are never mirrored
+/// into `clips/dataset/` (where static-media middleware only applies full-frame privacy masks).
+fn persist_dataset_sample_crop_xywh_sync(
+    media_dir: &Path,
+    sample_id: &str,
+    crop_xywh: Option<[f64; 4]>,
+) -> bool {
+    if !is_safe_id(sample_id) {
+        return false;
+    }
+    let sidecar_fname = dataset_sample_crop_sidecar_name(sample_id);
+    match crop_xywh {
+        Some(crop) if crate::media_redaction::is_valid_norm_crop_xywh(crop) => {
+            remove_clips_dataset_mirror_sync(media_dir, &format!("{sample_id}.webp"));
+            let Some(dataset_dir) = crate::media_fs::ensure_safe_media_subdir(media_dir, "dataset")
+            else {
+                return false;
+            };
+            let Ok(payload) = serde_json::to_vec(&crop) else {
+                return false;
+            };
+            crate::media_fs::write_atomic_non_symlink_file(&dataset_dir, &sidecar_fname, &payload)
+        }
+        _ => {
+            if let Some(dataset_dir) =
+                crate::media_fs::ensure_path_within_media_dir(media_dir, &media_dir.join("dataset"))
+            {
+                crate::media_fs::remove_non_symlink_dir_child(&dataset_dir, &sidecar_fname);
+            }
+            true
+        }
+    }
+}
+
 /// Removes all canonical artifact files (`recorded_image_path`, `media_dir/dataset/{sample_id}.webp`,
 /// `media_dir/clips/dataset/{sample_id}.webp`) symmetrically and returns the number of deleted files.
 pub fn delete_sample_artifacts(
@@ -1543,6 +1663,16 @@ pub fn delete_sample_artifacts(
         if std::fs::remove_file(&safe_path).is_ok() {
             removed += 1;
         }
+    }
+
+    if is_safe_sample_id(sample_id)
+        && let Some(dataset_dir) =
+            crate::media_fs::ensure_path_within_media_dir(media_dir, &media_dir.join("dataset"))
+    {
+        crate::media_fs::remove_non_symlink_dir_child(
+            &dataset_dir,
+            &dataset_sample_crop_sidecar_name(sample_id),
+        );
     }
 
     removed
@@ -2251,7 +2381,9 @@ pub async fn verify_event_with_genai_components_and_comms(
         .or_else(|| ev["data"]["top_score"].as_f64())
         .unwrap_or(0.5);
 
-    let priv_mask = camera_privacy_mask_value(&config, camera).await;
+    let priv_policy = crate::media_redaction::MediaDeliveryGate::new(config.clone())
+        .camera_mask_policy(camera)
+        .await;
     let clips_dir = media_dir.join("clips");
     let candidates = [
         (
@@ -2269,14 +2401,14 @@ pub async fn verify_event_with_genai_components_and_comms(
         (clips_dir.join(format!("{event_id}.jpg")), "image/jpeg"),
     ];
 
-    let mut raw_img_bytes: Option<(Vec<u8>, &'static str)> = None;
+    let mut raw_img_bytes: Option<(Vec<u8>, &'static str, bool)> = None;
     for (path, mime) in candidates {
         if let Some(safe_path) = ensure_clips_artifact_path(&media_dir, &path)
             && let Some(bytes) =
                 read_bounded_non_symlink_bytes(&safe_path, MAX_DATASET_SAMPLE_FILE_BYTES).await
             && !bytes.is_empty()
         {
-            raw_img_bytes = Some((bytes, mime));
+            raw_img_bytes = Some((bytes, mime, false));
             break;
         }
     }
@@ -2286,14 +2418,18 @@ pub async fn verify_event_with_genai_components_and_comms(
         && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(thumb.trim())
         && !decoded.is_empty()
     {
-        raw_img_bytes = Some((decoded, "image/webp"));
+        raw_img_bytes = Some((decoded, "image/webp", true));
     }
 
     let (final_bytes, mime_type) = match raw_img_bytes {
-        Some((bytes, mime)) => {
-            redact_image_bytes_with_privacy_mask_async(
+        Some((bytes, mime, from_thumbnail)) => {
+            let crop_xywh = from_thumbnail
+                .then(|| crate::media_redaction::extract_event_crop_xywh(&ev))
+                .flatten();
+            crate::media_redaction::MediaDeliveryGate::redact_image_bytes_with_policy_and_crop_async(
                 bytes,
-                priv_mask.clone(),
+                priv_policy.clone(),
+                crop_xywh,
                 mime == "image/jpeg",
             )
             .await
@@ -2301,7 +2437,7 @@ pub async fn verify_event_with_genai_components_and_comms(
         None => {
             if let Some(thumb) = ev["thumbnail"].as_str()
                 && !thumb.is_empty()
-                && !has_active_privacy_mask(priv_mask.as_ref())
+                && !priv_policy.is_configured()
             {
                 (
                     base64::engine::general_purpose::STANDARD
@@ -2517,8 +2653,10 @@ pub async fn redact_dataset_sample_file_if_masked(
     media_dir: &Path,
     sample: &DatasetSampleDto,
 ) {
-    let priv_mask = camera_privacy_mask_value(config, &sample.camera).await;
-    if !has_active_privacy_mask(priv_mask.as_ref()) {
+    let priv_policy = crate::media_redaction::MediaDeliveryGate::new(config.clone())
+        .camera_mask_policy(&sample.camera)
+        .await;
+    if !priv_policy.is_configured() {
         return;
     }
     let sample_path = PathBuf::from(&sample.image_path);
@@ -2538,8 +2676,16 @@ pub async fn redact_dataset_sample_file_if_masked(
         && let Some(raw_bytes) =
             read_bounded_non_symlink_bytes(&safe_path, MAX_DATASET_SAMPLE_FILE_BYTES).await
     {
+        let sidecar = read_dataset_sample_crop_sidecar(media_dir, &sample.id).await;
+        let effective_policy = sidecar.effective_policy(&priv_policy);
         let (redacted, _) =
-            redact_image_bytes_with_privacy_mask_async(raw_bytes, priv_mask, false).await;
+            crate::media_redaction::MediaDeliveryGate::redact_image_bytes_with_policy_and_crop_async(
+                raw_bytes,
+                effective_policy,
+                sidecar.as_crop(),
+                false,
+            )
+            .await;
         if let Some(fname) = safe_path.file_name().and_then(|s| s.to_str()) {
             if let Err(err) =
                 atomic_write_within_media_subdir(media_dir, "dataset", fname, &redacted).await
@@ -2550,23 +2696,32 @@ pub async fn redact_dataset_sample_file_if_masked(
                 if let Some(safe_mirror) = ensure_clips_artifact_path(media_dir, &clips_mirror) {
                     let _ = tokio::fs::remove_file(&safe_mirror).await;
                 }
+            } else if sidecar != DatasetCropSidecar::Absent {
+                let media_dir_owned = media_dir.to_path_buf();
+                let fname_owned = fname.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    remove_clips_dataset_mirror_sync(&media_dir_owned, &fname_owned);
+                })
+                .await;
             } else {
-                let clips_dataset_dir = media_dir.join("clips").join("dataset");
-                if let Err(err) = crate::pipeline::write_contained_media_file(
-                    media_dir,
-                    &clips_dataset_dir,
-                    fname,
-                    &redacted,
-                ) {
-                    warn!(
-                        "Failed to persist redacted dataset mirror sample 'clips/dataset/{fname}': {err:#}"
-                    );
-                    let clips_mirror = clips_dataset_dir.join(fname);
-                    if let Some(safe_mirror) = ensure_clips_artifact_path(media_dir, &clips_mirror)
-                    {
-                        let _ = tokio::fs::remove_file(&safe_mirror).await;
+                let media_dir_owned = media_dir.to_path_buf();
+                let fname_owned = fname.to_string();
+                let redacted_for_mirror = redacted;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let clips_dataset_dir = media_dir_owned.join("clips").join("dataset");
+                    if let Err(err) = crate::pipeline::write_contained_media_file(
+                        &media_dir_owned,
+                        &clips_dataset_dir,
+                        &fname_owned,
+                        &redacted_for_mirror,
+                    ) {
+                        warn!(
+                            "Failed to persist redacted dataset mirror sample 'clips/dataset/{fname_owned}': {err:#}"
+                        );
+                        remove_clips_dataset_mirror_sync(&media_dir_owned, &fname_owned);
                     }
-                }
+                })
+                .await;
             }
         }
     }
@@ -2586,6 +2741,16 @@ pub async fn resolve_event_clean_snapshot_with_ir(
     ev: &Value,
     event_id: &str,
 ) -> (Vec<u8>, u32, u32, bool) {
+    let (bytes, w, h, is_ir, _) =
+        resolve_event_clean_snapshot_with_source(media_dir, ev, event_id).await;
+    (bytes, w, h, is_ir)
+}
+
+async fn resolve_event_clean_snapshot_with_source(
+    media_dir: &Path,
+    ev: &Value,
+    event_id: &str,
+) -> (Vec<u8>, u32, u32, bool, bool) {
     let camera = ev["camera"].as_str().unwrap_or("camera");
     let clips_dir = media_dir.join("clips");
     let mut candidates = Vec::with_capacity(4);
@@ -2597,28 +2762,30 @@ pub async fn resolve_event_clean_snapshot_with_ir(
         candidates.push(clips_dir.join(format!("{event_id}-clean.jpg")));
         candidates.push(clips_dir.join(format!("{event_id}.jpg")));
     }
-    let mut found_bytes: Option<Vec<u8>> = None;
+    let mut found_bytes: Option<(Vec<u8>, bool)> = None;
     for path in candidates {
         if let Some(safe_path) = ensure_clips_artifact_path(media_dir, &path)
             && let Some(bytes) =
                 read_bounded_non_symlink_bytes(&safe_path, MAX_DATASET_SAMPLE_FILE_BYTES).await
             && !bytes.is_empty()
         {
-            found_bytes = Some(bytes);
+            found_bytes = Some((bytes, false));
             break;
         }
     }
     if found_bytes.is_none()
         && let Some(b64) = ev["thumbnail"].as_str()
         && !b64.is_empty()
-        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
         && !bytes.is_empty()
     {
-        found_bytes = Some(bytes);
+        found_bytes = Some((bytes, true));
     }
-    let bytes = found_bytes.unwrap_or_else(|| {
+    let (bytes, from_thumbnail) = found_bytes.unwrap_or_else(|| {
         let img = RgbImage::from_pixel(64, 36, Rgb([24, 24, 24]));
-        encode_image_webp(&img).unwrap_or_else(|_| b"RIFF\x1a\x00\x00\x00WEBPVP8 ".to_vec())
+        let fallback =
+            encode_image_webp(&img).unwrap_or_else(|_| b"RIFF\x1a\x00\x00\x00WEBPVP8 ".to_vec());
+        (fallback, false)
     });
     tokio::task::spawn_blocking(move || {
         let mut out_bytes = bytes;
@@ -2635,14 +2802,14 @@ pub async fn resolve_event_clean_snapshot_with_ir(
                 out_bytes = webp;
             }
         }
-        (out_bytes, w, h, is_ir)
+        (out_bytes, w, h, is_ir, from_thumbnail)
     })
     .await
     .unwrap_or_else(|_| {
         let img = RgbImage::from_pixel(64, 36, Rgb([24, 24, 24]));
         let fallback =
             encode_image_webp(&img).unwrap_or_else(|_| b"RIFF\x1a\x00\x00\x00WEBPVP8 ".to_vec());
-        (fallback, 1280, 720, false)
+        (fallback, 1280, 720, false, false)
     })
 }
 
@@ -2686,20 +2853,35 @@ pub async fn create_dataset_sample_from_event_with_config(
         .or_else(|| ev["score"].as_f64())
         .unwrap_or(0.9);
 
-    let (raw_img_bytes, width, height, inferred_night_ir) =
-        resolve_event_clean_snapshot_with_ir(media_dir, &ev, event_id).await;
-    let priv_mask = if let Some(cfg_lock) = config {
-        camera_privacy_mask_value(cfg_lock, &camera).await
+    let (raw_img_bytes, width, height, inferred_night_ir, from_thumbnail) =
+        resolve_event_clean_snapshot_with_source(media_dir, &ev, event_id).await;
+    let priv_policy = if let Some(cfg_lock) = config {
+        crate::media_redaction::MediaDeliveryGate::new(cfg_lock.clone())
+            .camera_mask_policy(&camera)
+            .await
     } else if let Some(m) = ev["data"].get("privacy_mask") {
-        Some(m.clone())
+        PrivacyMaskPolicy::from_value(m, 0, 0)
     } else {
         db.path()
             .parent()
             .and_then(|dir| NinjaConfig::load(dir.join("config.yml")).ok())
-            .and_then(|loaded| loaded.cameras.get(&camera).map(|c| c.privacy_mask.clone()))
+            .map_or(PrivacyMaskPolicy::Disabled, |loaded| {
+                crate::media_redaction::MediaDeliveryGate::camera_mask_policy_from_config(
+                    &loaded, &camera,
+                )
+            })
     };
+    let crop_xywh = from_thumbnail
+        .then(|| crate::media_redaction::extract_event_crop_xywh(&ev))
+        .flatten();
     let (img_bytes, _) =
-        redact_image_bytes_with_privacy_mask_async(raw_img_bytes, priv_mask, false).await;
+        crate::media_redaction::MediaDeliveryGate::redact_image_bytes_with_policy_and_crop_async(
+            raw_img_bytes,
+            priv_policy,
+            crop_xywh,
+            false,
+        )
+        .await;
     let night_mode = ev["data"]["night_mode"]
         .as_bool()
         .unwrap_or(inferred_night_ir);
@@ -2714,29 +2896,69 @@ pub async fn create_dataset_sample_from_event_with_config(
         anyhow::bail!("Invalid dataset sample_id '{sample_id}'");
     }
     let sample_fname = format!("{sample_id}.webp");
+    // Persist (or clear) the crop sidecar and unlink any stale clips/dataset mirror BEFORE
+    // publishing `dataset/{sample_id}.webp`, eliminating any TOCTOU window for concurrent readers.
+    let media_dir_for_sidecar = media_dir.to_path_buf();
+    let sample_id_for_sidecar = sample_id.clone();
+    let sidecar_ok = tokio::task::spawn_blocking(move || {
+        persist_dataset_sample_crop_xywh_sync(
+            &media_dir_for_sidecar,
+            &sample_id_for_sidecar,
+            crop_xywh,
+        )
+    })
+    .await
+    .unwrap_or(false);
+    if !sidecar_ok {
+        anyhow::bail!("Failed to persist crop metadata for dataset sample '{sample_id}'");
+    }
     atomic_write_within_media_subdir(media_dir, "dataset", &sample_fname, &img_bytes).await?;
-    let clips_dataset_dir = media_dir.join("clips").join("dataset");
-    if crate::pipeline::write_contained_media_file(
-        media_dir,
-        &clips_dataset_dir,
-        &sample_fname,
-        &img_bytes,
-    )
-    .is_err()
-    {
-        let clips_mirror = clips_dataset_dir.join(&sample_fname);
-        if let Some(safe_mirror) = ensure_clips_artifact_path(media_dir, &clips_mirror) {
-            let _ = tokio::fs::remove_file(&safe_mirror).await;
-        }
+    if crop_xywh.is_none() {
+        let media_dir_owned = media_dir.to_path_buf();
+        let sample_fname_owned = sample_fname.clone();
+        let img_bytes_for_mirror = img_bytes;
+        let _ = tokio::task::spawn_blocking(move || {
+            let clips_dataset_dir = media_dir_owned.join("clips").join("dataset");
+            if crate::pipeline::write_contained_media_file(
+                &media_dir_owned,
+                &clips_dataset_dir,
+                &sample_fname_owned,
+                &img_bytes_for_mirror,
+            )
+            .is_err()
+            {
+                remove_clips_dataset_mirror_sync(&media_dir_owned, &sample_fname_owned);
+            }
+        })
+        .await;
     }
     let img_path = dataset_dir.join(&sample_fname);
 
     let use_xywh = event_uses_xywh_norm_boxes(&ev);
-    let to_yolo = |b: [f64; 4]| -> (f64, f64, f64, f64) {
-        if use_xywh {
+    let to_yolo = |b: [f64; 4]| -> Option<(f64, f64, f64, f64)> {
+        let (cx, cy, w, h) = if use_xywh {
             xywh_to_yolo_normalized(b)
         } else {
             event_box_to_yolo_normalized(b)
+        };
+        match crop_xywh {
+            Some([rx, ry, rw, rh])
+                if crate::media_redaction::is_valid_norm_crop_xywh([rx, ry, rw, rh]) =>
+            {
+                let x1 = (cx - w / 2.0).clamp(0.0, 1.0);
+                let y1 = (cy - h / 2.0).clamp(0.0, 1.0);
+                let x2 = (cx + w / 2.0).clamp(0.0, 1.0);
+                let y2 = (cy + h / 2.0).clamp(0.0, 1.0);
+                let lx1 = ((x1 - rx) / rw).clamp(0.0, 1.0);
+                let ly1 = ((y1 - ry) / rh).clamp(0.0, 1.0);
+                let lx2 = ((x2 - rx) / rw).clamp(0.0, 1.0);
+                let ly2 = ((y2 - ry) / rh).clamp(0.0, 1.0);
+                if lx2 <= lx1 || ly2 <= ly1 {
+                    return None;
+                }
+                Some(xyxy_to_yolo_normalized(lx1, ly1, lx2, ly2))
+            }
+            _ => Some((cx, cy, w, h)),
         }
     };
 
@@ -2747,21 +2969,22 @@ pub async fn create_dataset_sample_from_event_with_config(
     } else {
         let mut anns = Vec::new();
         let raw_box = extract_event_box_array(&ev);
-        let (cx, cy, w, h) = to_yolo(raw_box);
-        let class_id = ninjanvr_db::security_class_id(&label).unwrap_or(0);
-        let canonical_label = ninjanvr_db::security_class_label(class_id)
-            .unwrap_or("person")
-            .to_string();
-        anns.push(DatasetAnnotationBox {
-            class_id,
-            label: canonical_label,
-            cx,
-            cy,
-            w,
-            h,
-            score,
-            source: "event".to_string(),
-        });
+        if let Some((cx, cy, w, h)) = to_yolo(raw_box) {
+            let class_id = ninjanvr_db::security_class_id(&label).unwrap_or(0);
+            let canonical_label = ninjanvr_db::security_class_label(class_id)
+                .unwrap_or("person")
+                .to_string();
+            anns.push(DatasetAnnotationBox {
+                class_id,
+                label: canonical_label,
+                cx,
+                cy,
+                w,
+                h,
+                score,
+                source: "event".to_string(),
+            });
+        }
         if let Some(attrs) = ev["data"]["detected_attributes"].as_array() {
             for attr in attrs {
                 let Some(attr_lbl) = attr["label"].as_str() else {
@@ -2779,19 +3002,20 @@ pub async fn create_dataset_sample_from_event_with_config(
                         nb[2].as_f64().unwrap_or(0.0),
                         nb[3].as_f64().unwrap_or(0.0),
                     ];
-                    let (acx, acy, aw, ah) = to_yolo(arr);
-                    anns.push(DatasetAnnotationBox {
-                        class_id: attr_cid,
-                        label: ninjanvr_db::security_class_label(attr_cid)
-                            .unwrap_or(attr_lbl)
-                            .to_string(),
-                        cx: acx,
-                        cy: acy,
-                        w: aw,
-                        h: ah,
-                        score: attr["score"].as_f64().unwrap_or(0.9),
-                        source: "event".to_string(),
-                    });
+                    if let Some((acx, acy, aw, ah)) = to_yolo(arr) {
+                        anns.push(DatasetAnnotationBox {
+                            class_id: attr_cid,
+                            label: ninjanvr_db::security_class_label(attr_cid)
+                                .unwrap_or(attr_lbl)
+                                .to_string(),
+                            cx: acx,
+                            cy: acy,
+                            w: aw,
+                            h: ah,
+                            score: attr["score"].as_f64().unwrap_or(0.9),
+                            source: "event".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -2809,8 +3033,9 @@ pub async fn create_dataset_sample_from_event_with_config(
                     nb[2].as_f64().unwrap_or(0.0),
                     nb[3].as_f64().unwrap_or(0.0),
                 ];
-                if arr.iter().any(|&v| v > 0.0) {
-                    let (acx, acy, aw, ah) = to_yolo(arr);
+                if arr.iter().any(|&v| v > 0.0)
+                    && let Some((acx, acy, aw, ah)) = to_yolo(arr)
+                {
                     anns.push(DatasetAnnotationBox {
                         class_id: extra_cid,
                         label: extra_lbl.to_string(),
@@ -3188,11 +3413,19 @@ pub fn load_dataset_sample_image_bytes_sync(
     state: &AppState,
     sample: &DatasetSampleDto,
 ) -> Vec<u8> {
+    load_dataset_sample_image_with_crop_sync(state, sample).0
+}
+
+fn load_dataset_sample_image_with_crop_sync(
+    state: &AppState,
+    sample: &DatasetSampleDto,
+) -> (Vec<u8>, DatasetCropSidecar) {
     let direct_path = PathBuf::from(&sample.image_path);
     if let Some(safe_direct) = ensure_dataset_sample_path(&state.media_dir, &direct_path)
         && let Some(bytes) = read_bounded_dataset_file_sync(&safe_direct)
     {
-        return bytes;
+        let sidecar = read_dataset_sample_crop_sidecar_sync(&state.media_dir, &sample.id);
+        return (bytes, sidecar);
     }
     if is_safe_id(&sample.id) {
         let sample_fname = format!("{}.webp", sample.id);
@@ -3200,7 +3433,8 @@ pub fn load_dataset_sample_image_bytes_sync(
         if let Some(safe_fallback) = ensure_dataset_sample_path(&state.media_dir, &dataset_fallback)
             && let Some(bytes) = read_bounded_dataset_file_sync(&safe_fallback)
         {
-            return bytes;
+            let sidecar = read_dataset_sample_crop_sidecar_sync(&state.media_dir, &sample.id);
+            return (bytes, sidecar);
         }
         let clips_mirror = state
             .media_dir
@@ -3210,6 +3444,7 @@ pub fn load_dataset_sample_image_bytes_sync(
         if let Some(safe_mirror) = ensure_clips_artifact_path(&state.media_dir, &clips_mirror)
             && let Some(bytes) = read_bounded_dataset_file_sync(&safe_mirror)
         {
+            let _ = persist_dataset_sample_crop_xywh_sync(&state.media_dir, &sample.id, None);
             let dataset_dir = state.media_dir.join("dataset");
             let _ = crate::pipeline::write_contained_media_file(
                 &state.media_dir,
@@ -3217,7 +3452,7 @@ pub fn load_dataset_sample_image_bytes_sync(
                 &sample_fname,
                 &bytes,
             );
-            return bytes;
+            return (bytes, DatasetCropSidecar::Absent);
         }
     }
     if let Some(ref ev_id) = sample.event_id
@@ -3226,40 +3461,55 @@ pub fn load_dataset_sample_image_bytes_sync(
         && ev["camera"].as_str() == Some(sample.camera.as_str())
     {
         let clips_dir = state.media_dir.join("clips");
-        for cand in [
-            clips_dir.join(format!("{}-{ev_id}-clean.webp", sample.camera)),
-            clips_dir.join(format!("{}-{ev_id}.webp", sample.camera)),
-            clips_dir.join(format!("{ev_id}-clean.jpg")),
-            clips_dir.join(format!("{ev_id}.jpg")),
-        ] {
+        let mut cands = Vec::with_capacity(4);
+        if is_safe_id(&sample.camera) {
+            cands.push(clips_dir.join(format!("{}-{ev_id}-clean.webp", sample.camera)));
+            cands.push(clips_dir.join(format!("{}-{ev_id}.webp", sample.camera)));
+        }
+        cands.push(clips_dir.join(format!("{ev_id}-clean.jpg")));
+        cands.push(clips_dir.join(format!("{ev_id}.jpg")));
+        for cand in cands {
             if let Some(safe_cand) = ensure_clips_artifact_path(&state.media_dir, &cand)
                 && let Some(bytes) = read_bounded_dataset_file_sync(&safe_cand)
             {
-                return bytes;
+                return (bytes, DatasetCropSidecar::Absent);
             }
         }
         if let Some(b64) = ev["thumbnail"].as_str()
             && !b64.is_empty()
-            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
             && !bytes.is_empty()
             && (bytes.len() as u64) <= MAX_DATASET_SAMPLE_FILE_BYTES
         {
-            return bytes;
+            let sidecar = crate::media_redaction::extract_event_crop_xywh(&ev)
+                .map_or(DatasetCropSidecar::Absent, DatasetCropSidecar::Valid);
+            return (bytes, sidecar);
         }
     }
     let img = RgbImage::from_pixel(64, 36, Rgb([24, 24, 24]));
-    encode_image_webp(&img).unwrap_or_else(|_| b"RIFF\x1a\x00\x00\x00WEBPVP8 ".to_vec())
+    (
+        encode_image_webp(&img).unwrap_or_else(|_| b"RIFF\x1a\x00\x00\x00WEBPVP8 ".to_vec()),
+        DatasetCropSidecar::Absent,
+    )
 }
 
 pub async fn load_dataset_sample_image_bytes(
     state: &AppState,
     sample: &DatasetSampleDto,
 ) -> Vec<u8> {
+    load_dataset_sample_image_with_crop(state, sample).await.0
+}
+
+async fn load_dataset_sample_image_with_crop(
+    state: &AppState,
+    sample: &DatasetSampleDto,
+) -> (Vec<u8>, DatasetCropSidecar, bool) {
     let direct_path = PathBuf::from(&sample.image_path);
     if let Some(safe_direct) = ensure_dataset_sample_path(&state.media_dir, &direct_path)
         && let Some(bytes) = read_bounded_dataset_file(&safe_direct).await
     {
-        return bytes;
+        let sidecar = read_dataset_sample_crop_sidecar(&state.media_dir, &sample.id).await;
+        return (bytes, sidecar, false);
     }
     if is_safe_id(&sample.id) {
         let sample_fname = format!("{}.webp", sample.id);
@@ -3267,7 +3517,8 @@ pub async fn load_dataset_sample_image_bytes(
         if let Some(safe_fallback) = ensure_dataset_sample_path(&state.media_dir, &dataset_fallback)
             && let Some(bytes) = read_bounded_dataset_file(&safe_fallback).await
         {
-            return bytes;
+            let sidecar = read_dataset_sample_crop_sidecar(&state.media_dir, &sample.id).await;
+            return (bytes, sidecar, false);
         }
         let clips_mirror = state
             .media_dir
@@ -3277,6 +3528,13 @@ pub async fn load_dataset_sample_image_bytes(
         if let Some(safe_mirror) = ensure_clips_artifact_path(&state.media_dir, &clips_mirror)
             && let Some(bytes) = read_bounded_dataset_file(&safe_mirror).await
         {
+            let media_dir_owned = state.media_dir.clone();
+            let sample_id_owned = sample.id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ =
+                    persist_dataset_sample_crop_xywh_sync(&media_dir_owned, &sample_id_owned, None);
+            })
+            .await;
             let _ = atomic_write_within_media_subdir(
                 &state.media_dir,
                 "dataset",
@@ -3284,7 +3542,7 @@ pub async fn load_dataset_sample_image_bytes(
                 &bytes,
             )
             .await;
-            return bytes;
+            return (bytes, DatasetCropSidecar::Absent, false);
         }
     }
     if let Some(ref ev_id) = sample.event_id
@@ -3292,45 +3550,77 @@ pub async fn load_dataset_sample_image_bytes(
         && let Ok(Some(ev)) = state.db.get_event(ev_id)
         && ev["camera"].as_str() == Some(sample.camera.as_str())
     {
-        let (raw_bytes, _, _) =
-            resolve_event_clean_snapshot_bytes(&state.media_dir, &ev, ev_id).await;
-        let priv_mask = camera_privacy_mask_value(&state.config, &sample.camera).await;
+        let (raw_bytes, _, _, _, from_thumbnail) =
+            resolve_event_clean_snapshot_with_source(&state.media_dir, &ev, ev_id).await;
+        let crop_xywh = from_thumbnail
+            .then(|| crate::media_redaction::extract_event_crop_xywh(&ev))
+            .flatten();
+        let priv_policy = state
+            .media_delivery_gate
+            .camera_mask_policy(&sample.camera)
+            .await;
         let (redacted_bytes, _) =
-            redact_image_bytes_with_privacy_mask_async(raw_bytes, priv_mask, false).await;
-        if is_safe_id(&sample.id) {
-            let sample_fname = format!("{}.webp", sample.id);
-            let _ = atomic_write_within_media_subdir(
-                &state.media_dir,
-                "dataset",
-                &sample_fname,
-                &redacted_bytes,
+            crate::media_redaction::MediaDeliveryGate::redact_image_bytes_with_policy_and_crop_async(
+                raw_bytes,
+                priv_policy,
+                crop_xywh,
+                false,
             )
             .await;
-            let media_dir_owned = state.media_dir.clone();
-            let fname_owned = sample_fname.clone();
-            let bytes_for_mirror = redacted_bytes.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let clips_dataset_dir = media_dir_owned.join("clips").join("dataset");
-                if crate::pipeline::write_contained_media_file(
-                    &media_dir_owned,
-                    &clips_dataset_dir,
-                    &fname_owned,
-                    &bytes_for_mirror,
+        if is_safe_id(&sample.id) {
+            let sample_fname = format!("{}.webp", sample.id);
+            // Persist sidecar and unlink any stale mirror BEFORE writing dataset/{sample}.webp
+            // so concurrent readers never observe an unmarked sub-frame crop.
+            let media_dir_for_sidecar = state.media_dir.clone();
+            let sample_id_for_sidecar = sample.id.clone();
+            let sidecar_ok = tokio::task::spawn_blocking(move || {
+                persist_dataset_sample_crop_xywh_sync(
+                    &media_dir_for_sidecar,
+                    &sample_id_for_sidecar,
+                    crop_xywh,
                 )
-                .is_err()
-                {
-                    let mirror_p = clips_dataset_dir.join(&fname_owned);
-                    if let Some(safe_m) = ensure_clips_artifact_path(&media_dir_owned, &mirror_p) {
-                        let _ = std::fs::remove_file(safe_m);
-                    }
-                }
             })
-            .await;
+            .await
+            .unwrap_or(false);
+            if sidecar_ok
+                && atomic_write_within_media_subdir(
+                    &state.media_dir,
+                    "dataset",
+                    &sample_fname,
+                    &redacted_bytes,
+                )
+                .await
+                .is_ok()
+                && crop_xywh.is_none()
+            {
+                let media_dir_owned = state.media_dir.clone();
+                let fname_owned = sample_fname.clone();
+                let bytes_for_mirror = redacted_bytes.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let clips_dataset_dir = media_dir_owned.join("clips").join("dataset");
+                    if crate::pipeline::write_contained_media_file(
+                        &media_dir_owned,
+                        &clips_dataset_dir,
+                        &fname_owned,
+                        &bytes_for_mirror,
+                    )
+                    .is_err()
+                    {
+                        remove_clips_dataset_mirror_sync(&media_dir_owned, &fname_owned);
+                    }
+                })
+                .await;
+            }
         }
-        return redacted_bytes;
+        let sidecar = crop_xywh.map_or(DatasetCropSidecar::Absent, DatasetCropSidecar::Valid);
+        return (redacted_bytes, sidecar, true);
     }
     let img = RgbImage::from_pixel(64, 36, Rgb([24, 24, 24]));
-    encode_image_webp(&img).unwrap_or_else(|_| b"RIFF\x1a\x00\x00\x00WEBPVP8 ".to_vec())
+    (
+        encode_image_webp(&img).unwrap_or_else(|_| b"RIFF\x1a\x00\x00\x00WEBPVP8 ".to_vec()),
+        DatasetCropSidecar::Absent,
+        false,
+    )
 }
 
 pub async fn api_dataset_sample_image_webp(
@@ -3358,9 +3648,25 @@ pub async fn api_dataset_sample_image_webp(
         )
             .into_response();
     }
-    let priv_mask = camera_privacy_mask_value(&state.config, &sample.camera).await;
-    let raw_bytes = load_dataset_sample_image_bytes(&state, &sample).await;
-    let (bytes, _) = redact_image_bytes_with_privacy_mask_async(raw_bytes, priv_mask, false).await;
+    let (raw_bytes, sidecar, already_redacted) =
+        load_dataset_sample_image_with_crop(&state, &sample).await;
+    let bytes = if already_redacted {
+        raw_bytes
+    } else {
+        let priv_policy = state
+            .media_delivery_gate
+            .camera_mask_policy(&sample.camera)
+            .await;
+        let effective_policy = sidecar.effective_policy(&priv_policy);
+        crate::media_redaction::MediaDeliveryGate::redact_image_bytes_with_policy_and_crop_async(
+            raw_bytes,
+            effective_policy,
+            sidecar.as_crop(),
+            false,
+        )
+        .await
+        .0
+    };
     ([(header::CONTENT_TYPE, "image/webp")], bytes).into_response()
 }
 
@@ -3379,10 +3685,24 @@ pub async fn auto_annotate_dataset_sample(
     else {
         anyhow::bail!("Dataset sample '{sample_id}' not found");
     };
-    let raw_img_bytes = load_dataset_sample_image_bytes(state, &sample).await;
-    let priv_mask = camera_privacy_mask_value(&state.config, &sample.camera).await;
-    let (img_bytes, mime_type) =
-        redact_image_bytes_with_privacy_mask_async(raw_img_bytes, priv_mask, false).await;
+    let (raw_img_bytes, sidecar, already_redacted) =
+        load_dataset_sample_image_with_crop(state, &sample).await;
+    let (img_bytes, mime_type) = if already_redacted {
+        (raw_img_bytes, "image/webp")
+    } else {
+        let priv_policy = state
+            .media_delivery_gate
+            .camera_mask_policy(&sample.camera)
+            .await;
+        let effective_policy = sidecar.effective_policy(&priv_policy);
+        crate::media_redaction::MediaDeliveryGate::redact_image_bytes_with_policy_and_crop_async(
+            raw_img_bytes,
+            effective_policy,
+            sidecar.as_crop(),
+            false,
+        )
+        .await
+    };
     let img_b64 = base64::engine::general_purpose::STANDARD.encode(&img_bytes);
 
     let genai = state.config.read().await.genai.clone();
@@ -3981,17 +4301,20 @@ pub async fn api_dataset_export_zip(
             } else {
                 "train"
             };
-            let raw_img_bytes = load_dataset_sample_image_bytes_sync(&state_for_zip, &sample);
-            let (img_bytes, _) = if let Some(policy) = privacy_policies.get(&sample.camera) {
-                crate::media_redaction::MediaDeliveryGate::redact_image_bytes_with_policy(
+            let (raw_img_bytes, sidecar) =
+                load_dataset_sample_image_with_crop_sync(&state_for_zip, &sample);
+            let img_bytes = if let Some(policy) = privacy_policies.get(&sample.camera) {
+                let effective_policy = sidecar.effective_policy(policy);
+                crate::media_redaction::MediaDeliveryGate::redact_image_bytes_with_policy_and_crop(
                     &raw_img_bytes,
-                    policy,
+                    &effective_policy,
+                    sidecar.as_crop(),
                     false,
                 )
+                .0
             } else {
-                redact_image_bytes_with_privacy_mask(&raw_img_bytes, None, false)
+                raw_img_bytes
             };
-            drop(raw_img_bytes);
 
             let label_txt = if sample.sample_kind == "hard_negative" || sample.annotations.is_empty()
             {

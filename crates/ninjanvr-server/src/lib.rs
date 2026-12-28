@@ -3803,6 +3803,7 @@ fn emit_heuristics_to_logs(log_hub: &LogBufferHub, alerts: &[HeuristicAlertDto])
 
 const MAX_BULK_IDS: usize = 1000;
 
+#[cfg(test)]
 pub(crate) fn redact_image_bytes_with_privacy_mask(
     raw_bytes: &[u8],
     privacy_mask: Option<&Value>,
@@ -5912,21 +5913,31 @@ async fn serve_event_thumb(state: &AppState, id: &str, content_type: &'static st
     }
     let prefer_jpeg = content_type == "image/jpeg";
     if let Ok(Some(ev)) = state.db.get_event(id) {
-        let cam_opt = ev["camera"].as_str().filter(|c| is_safe_id(c));
-        let priv_mask = if let Some(cam) = cam_opt {
-            camera_privacy_mask_value(&state.config, cam).await
+        let raw_cam_opt = ev["camera"].as_str();
+        let priv_policy = if let Some(cam) = raw_cam_opt {
+            state.media_delivery_gate.camera_mask_policy(cam).await
         } else {
-            None
+            ninjanvr_vision::PrivacyMaskPolicy::Disabled
         };
-        if let Some(b64) = ev["thumbnail"].as_str()
-            && !b64.is_empty()
+        if let Some(b64) = ev["thumbnail"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+            && !bytes.is_empty()
         {
+            let crop_xywh = media_redaction::extract_event_crop_xywh(&ev);
             let (out_bytes, _) =
-                redact_image_bytes_with_privacy_mask_async(bytes, priv_mask, prefer_jpeg).await;
+                media_redaction::MediaDeliveryGate::redact_image_bytes_with_policy_and_crop_async(
+                    bytes,
+                    priv_policy,
+                    crop_xywh,
+                    prefer_jpeg,
+                )
+                .await;
             return ([(header::CONTENT_TYPE, content_type)], out_bytes).into_response();
         }
-        if let Some(cam) = cam_opt {
+        if let Some(cam) = raw_cam_opt.filter(|c| is_safe_id(c)) {
             let candidate = state
                 .media_dir
                 .join("clips")
@@ -5936,7 +5947,12 @@ async fn serve_event_thumb(state: &AppState, id: &str, content_type: &'static st
                     read_bounded_non_symlink_bytes(&safe_p, MAX_DATASET_SAMPLE_FILE_BYTES).await
             {
                 let (out_bytes, _) =
-                    redact_image_bytes_with_privacy_mask_async(bytes, priv_mask, false).await;
+                    media_redaction::MediaDeliveryGate::redact_image_bytes_with_policy_async(
+                        bytes,
+                        priv_policy,
+                        false,
+                    )
+                    .await;
                 return ([(header::CONTENT_TYPE, "image/webp")], out_bytes).into_response();
             }
         }
