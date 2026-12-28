@@ -45,7 +45,7 @@ pub const GENAI_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_PRIVACY_MASK_DEPTH: usize = 16;
 
 pub fn build_snapshot_http_client() -> Option<reqwest::Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::ensure_rustls_crypto_provider();
     reqwest::Client::builder()
         .timeout(SNAPSHOT_HTTP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -54,7 +54,7 @@ pub fn build_snapshot_http_client() -> Option<reqwest::Client> {
 }
 
 pub fn build_siren_http_client() -> Option<reqwest::Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::ensure_rustls_crypto_provider();
     reqwest::Client::builder()
         .timeout(SIREN_HTTP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -561,7 +561,7 @@ pub async fn try_watchdog_camera_reboot(
     let effective_cam_cfg =
         crate::camera_protocols::enrich_camera_config_from_upstream(cfg, camera, cam_cfg);
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::ensure_rustls_crypto_provider();
     let Ok(client) = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(4))

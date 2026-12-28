@@ -227,7 +227,7 @@ impl GatewayState {
         vault_path: PathBuf,
         assets: Arc<dyn EmbeddedAssetProvider>,
     ) -> anyhow::Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls_tofu::ensure_rustls_crypto_provider();
         let roots = build_native_root_store();
         let config = DesktopConfig::load_or_default(&config_path);
         let vault = SecretVault::load_or_default(&vault_path);

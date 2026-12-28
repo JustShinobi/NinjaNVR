@@ -61,6 +61,7 @@ fn install_crash_log_panic_hook() {
 
 fn main() {
     install_crash_log_panic_hook();
+    ninjanvr_desktop::tls_tofu::ensure_rustls_crypto_provider();
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(

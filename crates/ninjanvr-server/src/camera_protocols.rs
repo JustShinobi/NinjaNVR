@@ -5343,7 +5343,7 @@ mod tests {
         });
 
         let rt = CameraDriverRuntime::new();
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::ensure_rustls_crypto_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))

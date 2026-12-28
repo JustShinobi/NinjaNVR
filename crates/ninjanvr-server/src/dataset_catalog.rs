@@ -144,7 +144,7 @@ pub async fn build_dns_pinned_genai_client(
         return Err("Disallowed or invalid GenAI host".to_string());
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::ensure_rustls_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
@@ -1845,7 +1845,7 @@ pub fn extract_models_from_provider_payload(provider: &str, val: &Value) -> Vec<
 }
 
 pub async fn discover_genai_models(genai: &GenAiConfig) -> Result<Vec<String>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::ensure_rustls_crypto_provider();
     let provider = genai.provider.trim().to_ascii_lowercase();
     let api_key = resolve_safe_genai_api_key(genai);
     let custom_base = genai

@@ -494,7 +494,8 @@ pub fn build_updater_http_client(
     allow_loopback_http: bool,
     overall_timeout: Duration,
 ) -> Result<reqwest::Client, DesktopUpdaterError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    crate::tls_tofu::ensure_rustls_crypto_provider();
+    let provider = crate::tls_tofu::default_rustls_crypto_provider();
     let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| DesktopUpdaterError::Network(format!("TLS init failed: {e}")))?

@@ -11,6 +11,20 @@ use rustls::{
 use sha2::{Digest, Sha256};
 use url::Url;
 
+pub fn default_rustls_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+pub fn ensure_rustls_crypto_provider() {
+    if CryptoProvider::get_default().is_none()
+        && rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .is_err()
+    {
+        tracing::trace!("rustls process-default CryptoProvider initialized concurrently");
+    }
+}
+
 pub fn build_native_root_store() -> Arc<RootCertStore> {
     let mut store = RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
@@ -40,7 +54,7 @@ pub struct PinnedOrNativeVerifier {
 
 impl PinnedOrNativeVerifier {
     pub fn new(roots: Arc<RootCertStore>, pinned_leaf_sha256: Option<String>) -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = default_rustls_crypto_provider();
         let webpki = if roots.is_empty() {
             None
         } else {
@@ -142,7 +156,7 @@ pub fn build_tls_client_config(
     roots: Arc<RootCertStore>,
     pinned_leaf_sha256: Option<String>,
 ) -> Result<ClientConfig, RustlsError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = default_rustls_crypto_provider();
     let verifier = Arc::new(PinnedOrNativeVerifier::new(roots, pinned_leaf_sha256));
     Ok(ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
@@ -266,7 +280,7 @@ pub async fn inspect_peer_leaf_fingerprint(server_url: &str) -> Option<(String, 
     let server_name = ServerName::try_from(host.clone()).ok()?;
 
     let captured = Arc::new(Mutex::new(None));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = default_rustls_crypto_provider();
     let verifier = Arc::new(CaptureLeafVerifier {
         provider: provider.clone(),
         captured_sha256: captured.clone(),
@@ -323,5 +337,18 @@ mod tests {
                 .verify_server_cert(&der_b, &[], &server_name, &[], UnixTime::now())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn default_aws_lc_rs_provider_installs_idempotently_and_exposes_pq_hybrid_kx() {
+        ensure_rustls_crypto_provider();
+        ensure_rustls_crypto_provider();
+        assert!(CryptoProvider::get_default().is_some());
+        let provider = default_rustls_crypto_provider();
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(reqwest::Client::builder().no_proxy().build().is_ok());
     }
 }
