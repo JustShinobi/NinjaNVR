@@ -78,7 +78,7 @@ use ninjanvr_comms::{CommsHub, SharedCommsHub};
 use ninjanvr_config::{
     Go2RtcSupervisor, NINJANVR_VERSION, NinjaConfig, scrub_json_value, scrub_rtsp_credentials,
 };
-use ninjanvr_db::{CameraScope, EventFilter, ExportRow, NinjaDatabase, ReviewFilter};
+use ninjanvr_db::{CameraScope, EventCursor, EventFilter, ExportRow, NinjaDatabase, ReviewFilter};
 use ninjanvr_infer::AiDetectorEngine;
 use ninjanvr_media::{
     Mp4ExportRequest, RecordingEngine, SharedActivityLedger, build_mp4_export_with_progress,
@@ -248,6 +248,9 @@ pub struct EventQueryParams {
     pub min_score: Option<f64>,
     pub stationary: Option<i32>,
     pub before: Option<f64>,
+    pub before_exclusive: Option<f64>,
+    pub page: Option<bool>,
+    pub cursor: Option<String>,
     pub after: Option<f64>,
     pub limit: Option<usize>,
     pub include_thumbnails: Option<i32>,
@@ -4429,7 +4432,7 @@ async fn api_events(
     jar: CookieJar,
     headers: HeaderMap,
     Query(q): Query<EventQueryParams>,
-) -> Json<Value> {
+) -> Response {
     let allowed = effective_caller_allowed_cameras(&state, &jar, &headers).await;
     let cameras = scope_cameras_filter(
         split_csv_opt(&q.cameras).or_else(|| split_csv_opt(&q.camera)),
@@ -4458,14 +4461,50 @@ async fn api_events(
         limit: q.limit,
     };
     let include_thumbnails = q.include_thumbnails.is_none_or(|v| v != 0);
-    let mut events = state
-        .run_db(move |db| db.query_events_with_thumbnails(&filter, include_thumbnails))
+    let cursor = match q
+        .cursor
+        .as_deref()
+        .map(serde_json::from_str::<EventCursor>)
+        .transpose()
+    {
+        Ok(cursor) => cursor,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"message": "Invalid event cursor"})),
+            )
+                .into_response();
+        }
+    };
+    let before_exclusive = q.before_exclusive;
+    let paginated = q.page.unwrap_or(false);
+    let mut page = match state
+        .run_db(move |db| {
+            db.query_event_page(&filter, include_thumbnails, before_exclusive, cursor)
+        })
         .await
-        .unwrap_or_default();
+    {
+        Ok(page) => page,
+        Err(_) if paginated => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(_) => return Json(json!([])).into_response(),
+    };
     if include_thumbnails {
-        redact_event_slice_thumbnails_if_masked(&state.config, &mut events).await;
+        redact_event_slice_thumbnails_if_masked(&state.config, &mut page.events).await;
     }
-    Json(Value::Array(events))
+    if paginated {
+        let cursor = match page
+            .next_cursor
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+        {
+            Ok(cursor) => cursor,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        Json(json!({ "events": page.events, "next_cursor": cursor })).into_response()
+    } else {
+        Json(Value::Array(page.events)).into_response()
+    }
 }
 
 async fn api_event_ids(

@@ -490,6 +490,26 @@ pub struct EventFilter {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EventCursor {
+    start_time: EventCursorTime,
+    id: String,
+}
+
+/// Keep the SQLite sort key, including textual timestamps in legacy rows.
+#[derive(Debug, Deserialize, Serialize)]
+enum EventCursorTime {
+    Integer(i64),
+    RealBits(u64),
+    Text(String),
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct EventPage {
+    pub events: Vec<Value>,
+    pub next_cursor: Option<EventCursor>,
+}
+
 /// Strips any `/media/<root>/` prefix (such as `/media/ninjanvr/`) and returns the relative path
 /// under the media mount (`recordings/...`, `clips/...`, `exports/...`).
 pub fn strip_media_root(path: &str) -> Option<&str> {
@@ -2648,15 +2668,28 @@ impl NinjaDatabase {
         filter: &EventFilter,
         include_thumbnails: bool,
     ) -> Result<Vec<Value>> {
+        Ok(self
+            .query_event_page(filter, include_thumbnails, None, None)?
+            .events)
+    }
+
+    pub fn query_event_page(
+        &self,
+        filter: &EventFilter,
+        include_thumbnails: bool,
+        before_exclusive: Option<f64>,
+        cursor: Option<EventCursor>,
+    ) -> Result<EventPage> {
         let requested_limit = filter.limit.unwrap_or(100).min(1000);
         if requested_limit == 0 {
-            return Ok(Vec::new());
+            return Ok(EventPage::default());
         }
         if filter.before.is_some_and(|v| !v.is_finite())
             || filter.after.is_some_and(|v| !v.is_finite())
             || filter.min_score.is_some_and(|v| !v.is_finite())
+            || before_exclusive.is_some_and(|v| !v.is_finite())
         {
-            return Ok(Vec::new());
+            return Ok(EventPage::default());
         }
 
         let mut req_plates: Vec<String> = Vec::new();
@@ -2700,7 +2733,7 @@ impl NinjaDatabase {
             }
         }
         if had_non_all_plate_token && req_plates.is_empty() {
-            return Ok(Vec::new());
+            return Ok(EventPage::default());
         }
 
         let capped_zones: Option<Vec<String>> = filter
@@ -2730,6 +2763,26 @@ impl NinjaDatabase {
         if let Some(before) = filter.before {
             bind_vals.push(rusqlite::types::Value::Real(before));
             sql.push_str(&format!(" AND start_time <= ?{}", bind_vals.len()));
+        }
+        if let Some(before) = before_exclusive {
+            bind_vals.push(rusqlite::types::Value::Real(before));
+            sql.push_str(&format!(" AND start_time < ?{}", bind_vals.len()));
+        }
+        if let Some(cursor) = cursor {
+            let start_time = match cursor.start_time {
+                EventCursorTime::Integer(value) => rusqlite::types::Value::Integer(value),
+                EventCursorTime::RealBits(bits) => {
+                    rusqlite::types::Value::Real(f64::from_bits(bits))
+                }
+                EventCursorTime::Text(value) => rusqlite::types::Value::Text(value),
+            };
+            bind_vals.push(start_time);
+            bind_vals.push(rusqlite::types::Value::Text(cursor.id));
+            sql.push_str(&format!(
+                " AND (start_time, id) < (?{}, ?{})",
+                bind_vals.len() - 1,
+                bind_vals.len()
+            ));
         }
         if let Some(after) = filter.after {
             bind_vals.push(rusqlite::types::Value::Real(after));
@@ -2824,12 +2877,27 @@ impl NinjaDatabase {
         };
         bind_vals.push(rusqlite::types::Value::Integer(sql_scan_limit as i64));
         sql.push_str(&format!(
-            " ORDER BY start_time DESC LIMIT ?{}",
+            " ORDER BY start_time DESC, id DESC LIMIT ?{}",
             bind_vals.len()
         ));
 
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals.iter()), |row| {
+            let sort_time = match row.get_ref(4)? {
+                rusqlite::types::ValueRef::Integer(value) => Some(EventCursorTime::Integer(value)),
+                rusqlite::types::ValueRef::Real(value) if value.is_finite() => {
+                    Some(EventCursorTime::RealBits(value.to_bits()))
+                }
+                rusqlite::types::ValueRef::Text(value) => std::str::from_utf8(value)
+                    .ok()
+                    .map(|value| EventCursorTime::Text(value.to_owned())),
+                _ => None,
+            };
+            let id: String = row.get(0)?;
+            let cursor = sort_time.map(|start_time| EventCursor {
+                start_time,
+                id: id.clone(),
+            });
             let start_time = value_to_f64(&row.get_ref(4)?).unwrap_or(0.0);
             let end_time = value_to_f64(&row.get_ref(5)?);
             let zones_raw: Option<String> = row.get(3).ok();
@@ -2854,8 +2922,8 @@ impl NinjaDatabase {
                 .or_else(|| data_json["stationary"].as_bool())
                 .unwrap_or(false);
 
-            Ok(json!({
-                "id": row.get::<_, String>(0)?,
+            Ok((cursor, json!({
+                "id": id,
                 "camera": row.get::<_, String>(1)?,
                 "label": row.get::<_, String>(2)?,
                 "zones": parse_json_or(zones_raw, json!([])),
@@ -2873,28 +2941,24 @@ impl NinjaDatabase {
                 "stationary": is_stationary,
                 "data": data_json,
                 "thumbnail": row.get::<_, Option<String>>(15).ok().flatten()
-            }))
+            })))
         })?;
 
-        let mut out = Vec::new();
-        let mut scanned_rows = 0usize;
-        for r in rows {
-            scanned_rows += 1;
-            let item = r?;
+        let mut page = EventPage::default();
+        for (index, row) in rows.enumerate() {
+            let (mut cursor, item) = row?;
+            // A bounded scan can end on a row that did not pass post-filtering.
+            if index + 1 == sql_scan_limit {
+                page.next_cursor = cursor.take();
+            }
             if let Some(ref zones) = capped_zones
                 && !json_array_matches_any(&item["zones"], zones, false)
             {
-                if scanned_rows >= MAX_DB_SCAN_ROWS {
-                    break;
-                }
                 continue;
             }
             if let Some(req_stat) = filter.stationary {
                 let is_stat = item["stationary"].as_bool().unwrap_or(false);
                 if is_stat != req_stat {
-                    if scanned_rows >= MAX_DB_SCAN_ROWS {
-                        break;
-                    }
                     continue;
                 }
             }
@@ -2911,18 +2975,18 @@ impl NinjaDatabase {
                         .iter()
                         .any(|rp| ev_plate_norm == *rp || ev_plate_norm.contains(rp))
                 {
-                    if scanned_rows >= MAX_DB_SCAN_ROWS {
-                        break;
-                    }
                     continue;
                 }
             }
-            out.push(item);
-            if out.len() >= requested_limit || scanned_rows >= MAX_DB_SCAN_ROWS {
+            page.events.push(item);
+            if page.events.len() >= requested_limit {
+                if cursor.is_some() {
+                    page.next_cursor = cursor;
+                }
                 break;
             }
         }
-        Ok(out)
+        Ok(page)
     }
 
     pub fn query_events_explore(&self, limit_per_label: usize) -> Result<Vec<Value>> {
@@ -14121,6 +14185,41 @@ mod tests {
             })
             .unwrap();
         assert_eq!(revs.len(), 4);
+
+        // Stationary rows can use up the bounded candidate scan before the
+        // first moving result. Resume at the scan boundary even on an empty page.
+        db.lock_conn()
+            .execute_batch(
+                r#"WITH RECURSIVE seq(i) AS (
+                       SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 1000
+                   )
+                   INSERT INTO event
+                       (id, camera, label, start_time, zones, has_clip, has_snapshot,
+                        retain_indefinitely, data)
+                   SELECT 'stationary_' || i, 'front_door', 'car', 2000 + i,
+                          '[]', 0, 0, 0, '{"stationary":true}'
+                   FROM seq"#,
+            )
+            .unwrap();
+        let moving = EventFilter {
+            stationary: Some(false),
+            limit: Some(5),
+            ..Default::default()
+        };
+        let first = db.query_event_page(&moving, false, None, None).unwrap();
+        assert!(first.events.is_empty());
+        let resume = first.next_cursor.expect("bounded scan must be resumable");
+        let next = db
+            .query_event_page(&moving, false, None, Some(resume))
+            .unwrap();
+        assert_eq!(
+            next.events
+                .iter()
+                .map(|event| event["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["ev_scan_7", "ev_scan_5", "ev_scan_3", "ev_scan_1"]
+        );
+        assert!(next.next_cursor.is_none());
 
         drop(db);
         let _ = std::fs::remove_file(&tmp);

@@ -389,8 +389,6 @@ export const App: React.FC = () => {
 
   // Object Explore state
   const [events, setEvents] = useState<EventItem[]>([]);
-  const eventsRef = useRef<EventItem[]>(events);
-  eventsRef.current = events;
   const [exploreQuery, setExploreQuery] = useState("");
   const [exploreCamera, setExploreCamera] = useState("all");
   const [exploreLabel, setExploreLabel] = useState("all");
@@ -1936,6 +1934,7 @@ export const App: React.FC = () => {
       }
       handleReconcileEvents(ev.id, { retainIndefinitely: next });
       notify(next ? t.common.eventRetainedToast : t.common.eventUnretainedToast);
+      return true;
     } catch {
       notify(t.common.eventRetainErrorToast);
     }
@@ -1958,6 +1957,7 @@ export const App: React.FC = () => {
       setEvents((prev) => prev.filter((x) => x.id !== id));
       if (selectedEvent?.id === id) setSelectedEvent(null);
       notify(t.common.eventDeletedToast);
+      return true;
     } catch {
       notify(t.common.eventDeleteErrorToast);
     }
@@ -3114,33 +3114,6 @@ export const App: React.FC = () => {
                     notify={notify}
                     onReconcileEvents={handleReconcileEvents}
                     userRole={userRole}
-                    onLoadOlderEvents={async (beforeTs, extraFilters) => {
-                      const url = buildEventsFeedUrl(null, 150, {
-                        before: beforeTs,
-                        camera: exploreCamera,
-                        label: exploreLabel,
-                        excludeLabel: extraFilters.excludeLabel,
-                        zone: extraFilters.zone,
-                        minScore: extraFilters.minScore,
-                        stationary: extraFilters.stationary,
-                        retainedOnly: exploreRetainedOnly,
-                        plate: extraFilters.plate,
-                      });
-                      const res = await fetch(url, { credentials: "include" });
-                      if (!res.ok) return 0;
-                      const older: EventItem[] = await res.json();
-                      if (!Array.isArray(older) || older.length === 0) return 0;
-                      const prevSnap = eventsRef.current;
-                      const existing = new Set(prevSnap.map((ev) => ev.id));
-                      const nextItems = older.filter((ev) => !existing.has(ev.id));
-                      if (nextItems.length > 0) {
-                        setEvents((prev) => {
-                          const curIds = new Set(prev.map((ev) => ev.id));
-                          return [...prev, ...older.filter((ev) => !curIds.has(ev.id))];
-                        });
-                      }
-                      return nextItems.length;
-                    }}
                   />
                 )}
 

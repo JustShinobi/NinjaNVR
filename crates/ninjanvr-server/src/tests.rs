@@ -1569,6 +1569,164 @@ async fn router_serves_vod_hls_playlists_init_and_m4s_segments() {
 }
 
 #[tokio::test]
+async fn event_search_resumes_across_ties_and_excludes_next_midnight() {
+    let ctx = setup_test_app().await;
+    // November 1, 2026 in New York lasts 25 hours.
+    let midnight = 1_793_505_600.0;
+    let next_midnight = 1_793_595_600.0;
+    let fixture = |id: &str, start_time: f64, end_time: Option<f64>| ninjanvr_db::EventDto {
+        id: id.to_owned(),
+        camera: "front_door".to_owned(),
+        label: "car".to_owned(),
+        zones: json!(["driveway"]),
+        start_time,
+        end_time,
+        has_clip: false,
+        has_snapshot: false,
+        plus_id: None,
+        retain_indefinitely: true,
+        sub_label: Some("synthetic".to_owned()),
+        top_score: Some(0.91),
+        false_positive: None,
+        box_coords: None,
+        data: json!({"recognized_license_plate": "ABC-123"}),
+        thumbnail: None,
+        area: None,
+        ratio: None,
+        score: None,
+        stationary: false,
+    };
+
+    let mut events = (0..12)
+        .map(|i| {
+            fixture(
+                &format!("tie-{i:02}"),
+                midnight + 4.125,
+                Some(midnight + 6.0),
+            )
+        })
+        .collect::<Vec<_>>();
+    events.extend([
+        fixture("last-hour", next_midnight - 0.125, None),
+        fixture("midnight", next_midnight, None),
+        fixture("crossing", midnight - 5.0, Some(midnight)),
+        fixture("previous-day", midnight - 5.0, Some(midnight - 0.125)),
+        fixture("open-previous-day", midnight - 5.0, None),
+    ]);
+    for (id, edit) in [
+        ("excluded-camera", 0),
+        ("excluded-label", 1),
+        ("excluded-zone", 2),
+        ("excluded-favorite", 3),
+        ("excluded-score", 4),
+        ("excluded-stationary", 5),
+        ("excluded-plate", 6),
+        ("excluded-sublabel", 7),
+    ] {
+        let mut event = fixture(id, midnight + 8.0, None);
+        match edit {
+            0 => event.camera = "test_other".to_owned(),
+            1 => event.label = "person".to_owned(),
+            2 => event.zones = json!(["porch"]),
+            3 => event.retain_indefinitely = false,
+            4 => event.top_score = Some(0.5),
+            5 => event.stationary = true,
+            6 => event.data = json!({"recognized_license_plate": "OTHER"}),
+            _ => event.sub_label = None,
+        }
+        events.push(event);
+    }
+    for event in &events {
+        ctx.state.db.upsert_event(event).unwrap();
+    }
+
+    async fn search(app: &Router, query: &str, cursor: Option<&str>) -> (StatusCode, Value) {
+        let mut url = reqwest::Url::parse("http://localhost/api/events/search").unwrap();
+        url.set_query(Some(query));
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{}?{}", url.path(), url.query().unwrap()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    let filters = format!(
+        "cameras=front_door&labels=car,person&exclude_labels=person&zones=driveway&sub_labels=synthetic&favorites=1&min_score=0.8&stationary=0&plate=ABC123&after={midnight}"
+    );
+    let paginated = format!("{filters}&before_exclusive={next_midnight}&limit=4&page=true");
+    let (status, page) = search(&ctx.app, &paginated, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let resume = page["next_cursor"].as_str().unwrap();
+    let ids = |page: &Value| {
+        page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&page), ["last-hour", "tie-11", "tie-10", "tie-09"]);
+
+    // A newer insertion belongs to a fresh search. An older insertion is reachable
+    // from the saved cursor, even if it ties the preceding page's final event.
+    let newer = fixture("newer", next_midnight - 0.0625, None);
+    let backfill = fixture("tie-08a", midnight + 4.125, None);
+    for event in [&newer, &backfill] {
+        ctx.state.db.upsert_event(event).unwrap();
+    }
+    let mut traversed = ids(&page);
+    let mut cursor = Some(resume.to_owned());
+    let mut page_count = 1;
+    while let Some(token) = cursor {
+        assert!(page_count < 6, "event cursor stopped advancing");
+        let (status, page) = search(&ctx.app, &paginated, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        traversed.extend(ids(&page));
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        page_count += 1;
+    }
+    let expected = [
+        "last-hour",
+        "tie-11",
+        "tie-10",
+        "tie-09",
+        "tie-08a",
+        "tie-08",
+        "tie-07",
+        "tie-06",
+        "tie-05",
+        "tie-04",
+        "tie-03",
+        "tie-02",
+        "tie-01",
+        "tie-00",
+        "crossing",
+    ];
+    assert_eq!(page_count, 4);
+    assert_eq!(traversed, expected);
+    assert_eq!(ids(&search(&ctx.app, &paginated, None).await.1)[0], "newer");
+    assert_eq!(
+        search(&ctx.app, &paginated, Some("invalid")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let legacy = format!("{filters}&before={next_midnight}&limit=1");
+    let (status, result) = search(&ctx.app, &legacy, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result[0]["id"], "midnight");
+}
+
+#[tokio::test]
 async fn router_manages_reviews_events_timeline_and_exports() {
     let ctx = setup_test_app().await;
     let app = &ctx.app;

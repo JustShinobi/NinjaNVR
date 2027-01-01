@@ -18,6 +18,8 @@ import {
   reconcileReviewMutation,
 } from "../utils/operationalFeed";
 
+declare const process: { env: { TZ?: string } };
+
 function makeEvent(overrides: Partial<EventItem> = {}): EventItem {
   return {
     id: "ev_1",
@@ -88,13 +90,48 @@ describe("operationalFeed — reviewDateFilter preservation, collection reconcil
       `/api/review?after=${expectedStart}&before=${expectedEnd}&limit=300`
     );
     expect(buildEventsFeedUrl("2026-11-14")).toBe(
-      `/api/events?after=${expectedStart}&before=${expectedEnd}&limit=250`
+      `/api/events?after=${expectedStart}&before_exclusive=${expectedEnd}&limit=250`
     );
 
     // Malformed or calendar-rollover dates fall back cleanly to unfiltered feed URL
     expect(buildReviewFeedUrl("2026-02-31")).toBe("/api/review?limit=200");
     expect(buildReviewFeedUrl("2026-13-01")).toBe("/api/review?limit=200");
     expect(buildEventsFeedUrl("not-a-date")).toBe("/api/events?limit=120");
+  });
+
+  test("event date pages retain the civil day and filters across timezones", () => {
+    const originalTimezone = process.env.TZ;
+    try {
+      for (const [timezone, date, start, end] of [
+        ["America/New_York", "2026-03-08", "2026-03-08T05:00:00Z", "2026-03-09T04:00:00Z"],
+        ["America/New_York", "2026-11-01", "2026-11-01T04:00:00Z", "2026-11-02T05:00:00Z"],
+        ["America/Sao_Paulo", "2026-11-01", "2026-11-01T03:00:00Z", "2026-11-02T03:00:00Z"],
+      ]) {
+        process.env.TZ = timezone;
+        const dayStart = Date.parse(start) / 1000;
+        const dayEnd = Date.parse(end) / 1000;
+        expect(parseOperationalDateBoundsSec(date)).toEqual({ dayStart, dayEnd });
+
+        const url = new URL(buildEventsFeedUrl(date, 4, {
+          page: true,
+          camera: "yard",
+          label: "car",
+          retainedOnly: true,
+        }), "http://localhost");
+        expect(Object.fromEntries(url.searchParams)).toEqual({
+          after: String(dayStart),
+          before_exclusive: String(dayEnd),
+          cameras: "yard",
+          labels: "car",
+          favorites: "1",
+          page: "true",
+          limit: "4",
+        });
+      }
+    } finally {
+      if (originalTimezone === undefined) delete process.env.TZ;
+      else process.env.TZ = originalTimezone;
+    }
   });
 
   test("reconcileEventMutation propagates plate, sub-label, note, AI Judge verdict & false-positive updates to both master list and selectedEvent", () => {

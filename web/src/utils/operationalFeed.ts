@@ -52,7 +52,7 @@ export function parseOperationalDateBoundsSec(
   }
   return {
     dayStart,
-    dayEnd: dayStart + 86400,
+    dayEnd: new Date(year, month - 1, day + 1).getTime() / 1000,
   };
 }
 
@@ -98,6 +98,7 @@ export interface EventsFeedQueryOptions {
   retainedOnly?: boolean;
   plate?: string | null;
   before?: number | null;
+  page?: boolean;
 }
 
 /**
@@ -166,12 +167,9 @@ export function buildEventsFeedUrl(
   const params: string[] = [];
   if (bounds) {
     params.push(`after=${bounds.dayStart}`);
-    const effBefore =
-      typeof options?.before === "number" && Number.isFinite(options.before)
-        ? Math.min(bounds.dayEnd, options.before)
-        : bounds.dayEnd;
-    params.push(`before=${effBefore}`);
-  } else if (typeof options?.before === "number" && Number.isFinite(options.before)) {
+    params.push(`before_exclusive=${bounds.dayEnd}`);
+  }
+  if (typeof options?.before === "number" && Number.isFinite(options.before)) {
     params.push(`before=${options.before}`);
   }
   if (options?.camera && options.camera !== "all") {
@@ -208,6 +206,7 @@ export function buildEventsFeedUrl(
   if (options?.plate && options.plate.trim()) {
     params.push(`plate=${encodeURIComponent(options.plate.trim())}`);
   }
+  if (options?.page) params.push("page=true");
   params.push(`limit=${resolvedLimit}`);
   return `/api/events?${params.join("&")}`;
 }
