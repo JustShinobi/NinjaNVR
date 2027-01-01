@@ -81,9 +81,9 @@ use ninjanvr_config::{
 use ninjanvr_db::{CameraScope, EventCursor, EventFilter, ExportRow, NinjaDatabase, ReviewFilter};
 use ninjanvr_infer::AiDetectorEngine;
 use ninjanvr_media::{
-    Mp4ExportRequest, RecordingEngine, SharedActivityLedger, build_mp4_export_with_progress,
-    extract_historical_frame_jpeg, new_activity_ledger, probe_storage_writable,
-    resolve_export_segment_path,
+    Mp4ExportRequest, Mp4ExportSelection, RecordingEngine, SharedActivityLedger,
+    build_mp4_export_with_progress, build_mp4_export_with_selection, extract_historical_frame_jpeg,
+    new_activity_ledger, probe_storage_writable,
 };
 use pipeline::{SharedCameraMetrics, SharedLatestYuvFrames, VisionPipeline};
 use serde::{Deserialize, Serialize};
@@ -7840,28 +7840,15 @@ async fn api_export_create(
     let name_for_reg = name.clone();
     let cold_for_reg = cold_dir_opt.clone();
     let reg_res = tokio::task::spawn_blocking(
-        move || -> std::result::Result<ExportInProgressGuard, (StatusCode, String)> {
-            if run_async {
-                let mut segs = state_for_reg
-                    .db
-                    .query_recordings(&cam_for_reg, start, end)
+        move || {
+            let selection = if run_async {
+                let selection = Mp4ExportSelection::query(&state_for_reg.db, &cam_for_reg, start, end)
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                if segs.is_empty() {
-                    segs = state_for_reg
-                        .db
-                        .query_recordings(&cam_for_reg, start - 15.0, end + 15.0)
-                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                }
-                let has_any_disk_seg = segs.iter().any(|seg| {
-                    resolve_export_segment_path(
-                        &state_for_reg.media_dir,
-                        cold_for_reg.as_deref(),
-                        &cam_for_reg,
-                        &seg.path,
-                    )
-                    .is_some()
-                });
-                if !has_any_disk_seg {
+                if !selection.has_available_segment(
+                    &state_for_reg.media_dir,
+                    cold_for_reg.as_deref(),
+                    &cam_for_reg,
+                ) {
                     return Err((
                         StatusCode::BAD_REQUEST,
                         format!(
@@ -7869,7 +7856,10 @@ async fn api_export_create(
                         ),
                     ));
                 }
-            }
+                Some(selection)
+            } else {
+                None
+            };
             let export_id_exists =
                 |cand_id: &str| -> std::result::Result<bool, (StatusCode, String)> {
                     let in_db = state_for_reg
@@ -7939,19 +7929,20 @@ async fn api_export_create(
                 })?;
             // If the caller goes away during registration, dropping the detached
             // task's result must also remove the in-progress row.
-            Ok(ExportInProgressGuard {
+            let guard = ExportInProgressGuard {
                 db: state_for_reg.db,
                 media_dir: state_for_reg.media_dir,
                 reservation,
                 video_rel,
                 thumb_rel,
                 armed: true,
-            })
+            };
+            Ok((guard, selection))
         },
     )
     .await;
-    let mut in_progress_guard = match reg_res {
-        Ok(Ok(guard)) => guard,
+    let (mut in_progress_guard, selection) = match reg_res {
+        Ok(Ok(registered)) => registered,
         Ok(Err((code, msg))) => {
             return (code, Json(json!({ "success": false, "message": msg }))).into_response();
         }
@@ -8053,20 +8044,23 @@ async fn api_export_create(
                 .clamp(600, 7200);
             let export_res = tokio::time::timeout(
                 Duration::from_secs(adaptive_timeout_secs),
-                build_mp4_export_with_progress(Mp4ExportRequest {
-                    db: &bg_state.db,
-                    media_dir: &bg_state.media_dir,
-                    cold_dir: bg_cold.as_deref(),
-                    export_id: &bg_id,
-                    camera: &bg_cam,
-                    name: &bg_name,
-                    start_time: start,
-                    end_time: end,
-                    include_audio,
-                    privacy_mask: bg_mask.as_ref(),
-                    cancel_token: Some(cancel_flag.clone()),
-                    on_progress: Some(on_progress),
-                }),
+                build_mp4_export_with_selection(
+                    Mp4ExportRequest {
+                        db: &bg_state.db,
+                        media_dir: &bg_state.media_dir,
+                        cold_dir: bg_cold.as_deref(),
+                        export_id: &bg_id,
+                        camera: &bg_cam,
+                        name: &bg_name,
+                        start_time: start,
+                        end_time: end,
+                        include_audio,
+                        privacy_mask: bg_mask.as_ref(),
+                        cancel_token: Some(cancel_flag.clone()),
+                        on_progress: Some(on_progress),
+                    },
+                    selection,
+                ),
             )
             .await;
 

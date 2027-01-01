@@ -4995,6 +4995,34 @@ pub struct Mp4ExportRequest<'a> {
     pub on_progress: Option<Arc<dyn Fn(f64) + Send + Sync>>,
 }
 
+/// The ordered set of recording paths selected for an export before it enters the worker queue.
+pub struct Mp4ExportSelection(Vec<(String, f64)>);
+
+impl Mp4ExportSelection {
+    pub fn query(db: &NinjaDatabase, camera: &str, start: f64, end: f64) -> Result<Self> {
+        let mut rows = db.query_recordings(camera, start, end)?;
+        if rows.is_empty() {
+            rows = db.query_recordings(camera, start - 15.0, end + 15.0)?;
+        }
+        Ok(Self(
+            rows.into_iter()
+                .map(|row| (row.path, row.start_time))
+                .collect(),
+        ))
+    }
+
+    pub fn has_available_segment(
+        &self,
+        media_dir: &Path,
+        cold_dir: Option<&Path>,
+        camera: &str,
+    ) -> bool {
+        self.0.iter().any(|(path, _)| {
+            resolve_export_segment_path(media_dir, cold_dir, camera, path).is_some()
+        })
+    }
+}
+
 /// Checks whether `path` is a regular ISO-BMFF MP4 file containing a top-level `moov` box
 /// (distinguishing real recorded segments from synthetic unit-test `ftyp`-only stubs).
 pub fn mp4_file_has_moov_box(path: &Path) -> bool {
@@ -5367,6 +5395,14 @@ fn remove_export_file(path: &Path) {
 /// Concatenates recording segments into a single MP4 export file with cold-tier support,
 /// external cancellation, and real-time FFmpeg progress callbacks.
 pub async fn build_mp4_export_with_progress(req: Mp4ExportRequest<'_>) -> Result<()> {
+    build_mp4_export_with_selection(req, None).await
+}
+
+/// Uses the selection captured at admission for queued exports, or selects at worker start.
+pub async fn build_mp4_export_with_selection(
+    req: Mp4ExportRequest<'_>,
+    selection: Option<Mp4ExportSelection>,
+) -> Result<()> {
     struct ExportCancelGuard {
         db: NinjaDatabase,
         export_id: String,
@@ -5413,6 +5449,7 @@ pub async fn build_mp4_export_with_progress(req: Mp4ExportRequest<'_>) -> Result
         cancelled,
         cancel_gate,
         req.on_progress,
+        selection,
     )
     .await;
     if res.is_ok() {
@@ -5481,7 +5518,8 @@ async fn run_ffmpeg_export_with_progress(
         return false;
     }
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-progress", "pipe:1", "-nostats"])
+    // The concat demuxer can report a missing input as EOF and still exit successfully.
+    cmd.args(["-xerror", "-progress", "pipe:1", "-nostats"])
         .args(ffmpeg_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -5645,6 +5683,7 @@ async fn build_mp4_export_inner(
     cancelled: Arc<AtomicBool>,
     cancel_gate: Arc<std::sync::Mutex<ExportPublication>>,
     on_progress: Option<Arc<dyn Fn(f64) + Send + Sync>>,
+    selection: Option<Mp4ExportSelection>,
 ) -> Result<()> {
     struct ExportTempGuard {
         tmp_out_file: PathBuf,
@@ -5713,10 +5752,6 @@ async fn build_mp4_export_inner(
         );
     }
 
-    if let Some(ref cb) = on_progress {
-        cb(0.02);
-    }
-
     let db_prep = db.clone();
     let media_dir_prep = media_dir.to_path_buf();
     let cold_dir_prep = cold_dir.map(Path::to_path_buf);
@@ -5730,46 +5765,46 @@ async fn build_mp4_export_inner(
     let cancel_prep = cancelled.clone();
     let cancel_gate_prep = cancel_gate.clone();
     let (existing_paths, first_seg_start, any_has_moov, any_has_real_codec) =
-        tokio::task::spawn_blocking(move || -> Result<(Vec<PathBuf>, Option<f64>, bool, bool)> {
+        tokio::task::spawn_blocking(move || -> Result<(Vec<PathBuf>, f64, bool, bool)> {
             if cancel_prep.load(Ordering::SeqCst) {
                 anyhow::bail!("export {exp_id_prep} cancelled");
             }
-            let mut segments = db_prep.query_recordings(&cam_prep, start_time, end_time)?;
-            if segments.is_empty() {
-                segments =
-                    db_prep.query_recordings(&cam_prep, start_time - 15.0, end_time + 15.0)?;
-            }
-            if segments.is_empty() {
+            let Mp4ExportSelection(segments) = match selection {
+                Some(selection) => selection,
+                None => Mp4ExportSelection::query(&db_prep, &cam_prep, start_time, end_time)?,
+            };
+            let Some((_, first_seg_start)) = segments.first() else {
                 anyhow::bail!(
                     "no recording segments found for {cam_prep} in [{start_time}, {end_time}]"
                 );
-            }
+            };
+            let first_seg_start = *first_seg_start;
 
             std::fs::create_dir_all(&exports_dir_prep)?;
             std::fs::create_dir_all(&clips_dir_prep)?;
 
             let mut list_content = String::new();
-            let mut existing_paths = Vec::new();
-            let mut first_seg_start = None;
-            for seg in &segments {
-                if let Some(seg_canon) = resolve_export_segment_path(
+            let mut existing_paths = Vec::with_capacity(segments.len());
+            for (path, segment_start) in segments {
+                let Some(seg_canon) = resolve_export_segment_path(
                     &media_dir_prep,
                     cold_dir_prep.as_deref(),
                     &cam_prep,
-                    &seg.path,
-                ) && let Some(line) = format_ffmpeg_concat_file_line(&seg_canon)
-                {
-                    if first_seg_start.is_none() {
-                        first_seg_start = Some(seg.start_time);
-                    }
-                    list_content.push_str(&line);
-                    existing_paths.push(seg_canon);
-                }
+                    &path,
+                ) else {
+                    anyhow::bail!(
+                        "recording segment at {segment_start} is unavailable for export {exp_id_prep} on camera {cam_prep}"
+                    );
+                };
+                let Some(line) = format_ffmpeg_concat_file_line(&seg_canon) else {
+                    anyhow::bail!(
+                        "invalid concat path for recording segment at {segment_start} in export {exp_id_prep}"
+                    );
+                };
+                list_content.push_str(&line);
+                existing_paths.push(seg_canon);
             }
 
-            if existing_paths.is_empty() {
-                anyhow::bail!("no segment files exist on disk for export {exp_id_prep}");
-            }
             if cancel_prep.load(Ordering::SeqCst) {
                 anyhow::bail!("export {exp_id_prep} cancelled");
             }
@@ -5805,7 +5840,11 @@ async fn build_mp4_export_inner(
         .await
         .context("export preparation task panicked")??;
 
-    let trim_offset = first_seg_start.map_or(0.0, |s0| (start_time - s0).max(0.0));
+    if let Some(ref cb) = on_progress {
+        cb(0.02);
+    }
+
+    let trim_offset = (start_time - first_seg_start).max(0.0);
     let target_dur = (end_time - start_time).clamp(0.5, 86_400.0);
 
     let ffmpeg_bin = resolve_ffmpeg_bin();
@@ -5879,7 +5918,7 @@ async fn build_mp4_export_inner(
                     "failed to strip audio track for export {exp_id_v} on camera {cam_v}"
                 );
             }
-            if is_real_encoded_export {
+            if is_real_encoded_export || existing_paths.len() > 1 {
                 anyhow::bail!(
                     "failed to remux {} recording segment(s) for export {exp_id_v} on camera {cam_v}",
                     existing_paths.len()
@@ -6264,11 +6303,34 @@ mod tests {
 
         let seg1_disk = rec_dir.join("00.00.mp4");
         let seg2_disk = rec_dir.join("00.10.mp4");
-        // Write valid 2KB synthetic segment payloads
-        let mut fake_mp4 = vec![0u8; 2048];
-        fake_mp4[0..8].copy_from_slice(&[0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p']);
-        std::fs::write(&seg1_disk, &fake_mp4).unwrap();
-        std::fs::write(&seg2_disk, &fake_mp4).unwrap();
+        let source = Command::new(resolve_ffmpeg_bin())
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=96x64:rate=10",
+                "-t",
+                "10",
+                "-threads",
+                "1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&seg1_disk)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            source.status.success(),
+            "{}",
+            String::from_utf8_lossy(&source.stderr)
+        );
+        std::fs::copy(&seg1_disk, &seg2_disk).unwrap();
 
         db.insert_recording(&RecordingRow {
             id: "seg1".to_string(),
@@ -6318,7 +6380,7 @@ mod tests {
         let staging_mp4 = root.join("exports").join(format!(".{export_id}.tmp.mp4"));
         let thumb_webp = root.join("clips").join(format!("{export_id}.webp"));
 
-        assert!(final_mp4.exists(), "final exported MP4 must exist");
+        assert!(mp4_file_has_real_video_codec(&final_mp4));
         assert!(
             !staging_mp4.exists(),
             "staging .tmp.mp4 must be removed after atomic rename"

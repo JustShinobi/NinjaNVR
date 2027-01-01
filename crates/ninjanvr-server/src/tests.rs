@@ -8952,8 +8952,33 @@ cameras:
     // =========================================================================
     let seg_fd_1 = rec_fd_dir.join("00.00.mp4");
     let seg_fd_2 = rec_fd_dir.join("00.10.mp4");
-    std::fs::write(&seg_fd_1, &mp4_payload).unwrap();
-    std::fs::write(&seg_fd_2, &mp4_payload).unwrap();
+    let segment = std::process::Command::new(ninjanvr_media::resolve_ffmpeg_bin())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=96x64:rate=10",
+            "-t",
+            "10",
+            "-threads",
+            "1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&seg_fd_1)
+        .output()
+        .unwrap();
+    assert!(
+        segment.status.success(),
+        "{}",
+        String::from_utf8_lossy(&segment.stderr)
+    );
+    std::fs::copy(&seg_fd_1, &seg_fd_2).unwrap();
     state
         .db
         .insert_recording(&ninjanvr_db::RecordingRow {

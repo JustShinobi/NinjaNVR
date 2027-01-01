@@ -1881,3 +1881,377 @@ cameras:
     state.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+mod export_cleanup {
+    use super::*;
+    use ninjanvr_media::{Mp4ExportRequest, build_mp4_export_with_progress, resolve_ffmpeg_bin};
+    use ninjanvr_server::AppState;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const START: f64 = 10_000.0;
+    const NOW: f64 = START + 30.0 * 86_400.0;
+    const CAMERA: &str = "synthetic_a";
+    const OTHER_CAMERA: &str = "synthetic_b";
+
+    struct Fixture {
+        root: PathBuf,
+        state: AppState,
+        first: PathBuf,
+        second: PathBuf,
+        other: PathBuf,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("ninjanvr-export-cleanup-{}", rand::random::<u64>()));
+            let media = root.join("media");
+            std::fs::create_dir_all(&media).unwrap();
+            let config = root.join("config.yml");
+            std::fs::write(
+                &config,
+                format!(
+                    "database:\n  path: {}\nauth:\n  enabled: true\n  hash_iterations: 1000\n\
+                     mqtt:\n  enabled: false\ncameras:\n  {CAMERA}:\n    enabled: false\n",
+                    root.join("test.db").display()
+                ),
+            )
+            .unwrap();
+            let state = new_app_state(&config, root.join("web"), media, false)
+                .await
+                .unwrap();
+            state
+                .db
+                .create_user_with_cameras(
+                    "synthetic_admin",
+                    "synthetic_password",
+                    "admin",
+                    CAMERA,
+                    1000,
+                )
+                .unwrap();
+            let source = root.join("source.mp4");
+            let ffmpeg = std::process::Command::new(resolve_ffmpeg_bin())
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=96x64:rate=10",
+                    "-t",
+                    "10",
+                    "-threads",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&source)
+                .output()
+                .unwrap();
+            assert!(
+                ffmpeg.status.success(),
+                "{}",
+                String::from_utf8_lossy(&ffmpeg.stderr)
+            );
+            let insert = |camera: &str, id: &str, start: f64| {
+                let rel = format!("recordings/1970-01-01/02/{camera}/{id}.mp4");
+                let disk = state.media_dir.join(&rel);
+                std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+                std::fs::copy(&source, &disk).unwrap();
+                state
+                    .db
+                    .insert_recording(&RecordingRow {
+                        id: id.to_string(),
+                        camera: camera.to_string(),
+                        path: format!("/media/ninjanvr/{rel}"),
+                        start_time: start,
+                        end_time: start + 10.0,
+                        duration: 10.0,
+                        motion: 0,
+                        objects: 0,
+                        dbfs: 0,
+                        segment_size: 0.1,
+                        regions: 0,
+                        motion_heatmap: None,
+                    })
+                    .unwrap();
+                disk
+            };
+            let first = insert(CAMERA, "first", START);
+            let second = insert(CAMERA, "second", START + 10.0);
+            let other = insert(OTHER_CAMERA, "other", START + 10.0);
+            state
+                .db
+                .upsert_event(
+                    &serde_json::from_value(json!({
+                        "id": "favorite", "camera": CAMERA, "label": "person", "zones": [],
+                        "start_time": START + 1.0, "end_time": START + 2.0, "has_clip": true,
+                        "has_snapshot": false, "retain_indefinitely": true, "data": {}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            Self {
+                root,
+                state,
+                first,
+                second,
+                other,
+            }
+        }
+
+        async fn cleanup(&self, automatic: bool, include_pinned: bool) {
+            if automatic {
+                self.state.recorder.run_retention_pass_once(NOW).await;
+                return;
+            }
+            let cookie = mint_cookie(
+                &self.state.jwt_secret,
+                "synthetic_admin",
+                "admin",
+                Some(CAMERA),
+            );
+            let response = build_router_with_auth(self.state.clone(), true).oneshot(
+                Request::builder().method(Method::POST).uri("/api/storage/cleanup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, cookie)
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .body(Body::from(json!({
+                        "target": "recordings", "camera": CAMERA, "include_pinned": include_pinned
+                    }).to_string())).unwrap()
+            ).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["deleted_segments"], 1);
+        }
+
+        fn export_request<'a>(&'a self, id: &'a str) -> Mp4ExportRequest<'a> {
+            Mp4ExportRequest {
+                db: &self.state.db,
+                media_dir: &self.state.media_dir,
+                cold_dir: None,
+                export_id: id,
+                camera: CAMERA,
+                name: "Synthetic export",
+                start_time: START,
+                end_time: START + 20.0,
+                include_audio: false,
+                privacy_mask: None,
+                cancel_token: None,
+                on_progress: None,
+            }
+        }
+
+        async fn export(&self, id: &str) -> anyhow::Result<()> {
+            build_mp4_export_with_progress(self.export_request(id)).await
+        }
+
+        fn video(&self, id: &str) -> PathBuf {
+            self.state
+                .media_dir
+                .join("exports")
+                .join(format!("{id}.mp4"))
+        }
+
+        fn assert_not_published(&self, id: &str) {
+            assert!(self.state.db.get_export_by_id(id).unwrap().is_none());
+            for dir in ["exports", "clips"] {
+                let path = self.state.media_dir.join(dir);
+                if path.exists() {
+                    assert!(
+                        std::fs::read_dir(path).unwrap().all(|entry| !entry
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .contains(id))
+                    );
+                }
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn decoded_frames(video: &Path) -> usize {
+        let output = std::process::Command::new(resolve_ffmpeg_bin())
+            .args(["-v", "error", "-xerror", "-nostdin", "-i"])
+            .arg(video)
+            .args(["-an", "-f", "framehash", "-threads", "1", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .count()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn export_and_cleanup_agree_on_which_segments_were_used() {
+        for (automatic, checkpoint) in [(false, 0.02), (true, 0.02), (false, 0.96), (true, 0.96)] {
+            let fixture = Fixture::new().await;
+            let (selected, reached) = tokio::sync::oneshot::channel();
+            let (resume, released) = std::sync::mpsc::channel();
+            let barrier = std::sync::Mutex::new(Some((selected, released)));
+            let on_progress = Arc::new(move |progress| {
+                if progress == checkpoint
+                    && let Some((selected, released)) = barrier.lock().unwrap().take()
+                {
+                    selected.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            });
+            let id = "concurrent";
+            let fixture = Arc::new(fixture);
+            let cleanup_fixture = fixture.clone();
+            let cleanup = tokio::spawn(async move {
+                let fixture = cleanup_fixture;
+                tokio::time::timeout(Duration::from_secs(10), reached)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                fixture.cleanup(automatic, false).await;
+                assert!(fixture.first.is_file());
+                assert!(!fixture.second.exists());
+                assert!(fixture.other.is_file());
+                assert_eq!(
+                    fixture
+                        .state
+                        .db
+                        .query_recordings(CAMERA, START, START + 20.0)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert!(
+                    !fixture.video(id).exists(),
+                    "publication must follow this checkpoint"
+                );
+                resume.send(()).unwrap();
+            });
+            let mut request = fixture.export_request(id);
+            request.on_progress = Some(on_progress);
+            let result = build_mp4_export_with_progress(request).await;
+            cleanup.await.unwrap();
+            if checkpoint == 0.02 {
+                assert!(
+                    result.is_err(),
+                    "automatic={automatic}, published {} frames",
+                    decoded_frames(&fixture.video("concurrent"))
+                );
+                fixture.assert_not_published("concurrent");
+            } else {
+                result.unwrap();
+                assert_eq!(decoded_frames(&fixture.video("concurrent")), 200);
+            }
+
+            fixture.cleanup(false, true).await;
+            assert!(
+                !fixture.first.exists(),
+                "the explicit override removes pinned recordings"
+            );
+            assert!(fixture.other.is_file());
+            assert!(fixture.export("after_override").await.is_err());
+            fixture.assert_not_published("after_override");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_export_releases_its_artifacts_before_retry_and_cleanup() {
+        let fixture = Fixture::new().await;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = cancelled.clone();
+        let mut request = fixture.export_request("retry");
+        request.cancel_token = Some(cancelled);
+        request.on_progress = Some(Arc::new(move |progress| {
+            if progress == 0.96 {
+                signal.store(true, Ordering::SeqCst);
+            }
+        }));
+        let result = build_mp4_export_with_progress(request).await;
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        fixture.assert_not_published("retry");
+        fixture.export("retry").await.unwrap();
+        fixture.cleanup(true, false).await;
+        assert!(!fixture.second.exists());
+        assert_eq!(decoded_frames(&fixture.video("retry")), 200);
+    }
+
+    #[tokio::test]
+    async fn queued_export_fails_when_cleanup_removes_an_admitted_segment() {
+        let fixture = Fixture::new().await;
+        let state = &fixture.state;
+        let semaphore = state.export_jobs.worker_semaphore.clone();
+        let permits = semaphore.available_permits().try_into().unwrap();
+        let hold_worker = semaphore.acquire_many_owned(permits).await.unwrap();
+        let mut updates = state.comms.subscribe_ws();
+        let cookie = mint_cookie(&state.jwt_secret, "synthetic_admin", "admin", Some(CAMERA));
+        let response = build_router_with_auth(state.clone(), true)
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/export/{CAMERA}/start/{START}/end/{}",
+                        START + 20.0
+                    ))
+                    .header(header::COOKIE, cookie)
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"async":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        let id = body["export_id"].as_str().unwrap();
+        fixture.cleanup(false, false).await;
+        drop(hold_worker);
+
+        let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let update: Value = serde_json::from_str(&updates.recv().await.unwrap()).unwrap();
+                if update["topic"] == "exports" {
+                    let job: ninjanvr_server::export_jobs::ExportJobSnapshot =
+                        serde_json::from_str(update["payload"].as_str().unwrap()).unwrap();
+                    if job.id == id && job.status.is_terminal() {
+                        break job;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(terminal.error.is_some(), "{terminal:?}");
+        fixture.assert_not_published(id);
+    }
+
+    #[tokio::test]
+    async fn export_fails_when_a_selected_row_has_no_file() {
+        let fixture = Fixture::new().await;
+        std::fs::remove_file(&fixture.second).unwrap();
+        assert!(fixture.export("missing").await.is_err());
+        fixture.assert_not_published("missing");
+    }
+}
