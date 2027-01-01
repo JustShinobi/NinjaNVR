@@ -6138,7 +6138,8 @@ pub struct StreamProbeBody {
     pub url: Option<String>,
 }
 
-fn resolve_ffprobe_bin() -> PathBuf {
+/// Resolves FFprobe using the configured override, known installation paths, or PATH.
+pub fn resolve_ffprobe_bin() -> PathBuf {
     let mut candidates = Vec::new();
     if let Ok(env_bin) = std::env::var("NINJANVR_FFPROBE_BIN") {
         candidates.push(PathBuf::from(env_bin));

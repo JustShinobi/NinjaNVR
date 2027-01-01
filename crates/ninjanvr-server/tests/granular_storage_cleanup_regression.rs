@@ -1885,7 +1885,7 @@ cameras:
 mod export_cleanup {
     use super::*;
     use ninjanvr_media::{Mp4ExportRequest, build_mp4_export_with_progress, resolve_ffmpeg_bin};
-    use ninjanvr_server::AppState;
+    use ninjanvr_server::{AppState, resolve_ffprobe_bin};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2491,7 +2491,7 @@ mod export_cleanup {
     }
 
     fn decoded_timestamps(path: &Path) -> [Vec<f64>; 2] {
-        let output = std::process::Command::new("ffprobe")
+        let output = std::process::Command::new(resolve_ffprobe_bin())
             .args([
                 "-v",
                 "error",

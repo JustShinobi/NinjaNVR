@@ -6669,19 +6669,42 @@ mod tests {
         edit_v1.extend_from_slice(&10_000u64.to_be_bytes());
         edit_v1.extend_from_slice(&2_048i64.to_be_bytes());
         edit_v1.extend_from_slice(&[0, 1, 0, 0]);
-        let mut incomplete_list = edit_v0.clone();
-        incomplete_list[7] = 2;
-        for (edit, expected_duration) in [(edit_v0, 10.0), (edit_v1, 10.0), (incomplete_list, 10.1)]
-        {
-            let mut track = padded_track[8..].to_vec();
-            track.extend(make_box(b"edts", &make_box(b"elst", &edit)));
-            let mut movie = make_mvhd_v0(1000, 10_000);
-            movie.extend(make_box(b"trak", &track));
-            std::fs::write(&trimmed_path, wrap_mp4(&movie)).unwrap();
-            assert_eq!(
-                probe_mp4_duration_fast(&trimmed_path),
-                Some(expected_duration)
-            );
+        for (edit, long_duration) in [
+            (edit_v0, 10_200u32.to_be_bytes().to_vec()),
+            (edit_v1, 10_200u64.to_be_bytes().to_vec()),
+        ] {
+            let version = edit[0];
+            let field_size = long_duration.len();
+            let rate_offset = 8 + 2 * field_size;
+
+            let mut incomplete_list = edit.clone();
+            incomplete_list[7] = 2;
+            let mut negative_media_time = edit.clone();
+            negative_media_time[8 + field_size..rate_offset].fill(0xff);
+            let mut double_speed = edit.clone();
+            double_speed[rate_offset..].copy_from_slice(&[0, 2, 0, 0]);
+            let mut longer_than_media = edit.clone();
+            longer_than_media[8..8 + field_size].copy_from_slice(&long_duration);
+
+            for (case, list, expected_duration) in [
+                ("simple edit", edit.as_slice(), 10.0),
+                ("incomplete list", incomplete_list.as_slice(), 10.1),
+                ("negative media time", negative_media_time.as_slice(), 10.1),
+                ("non-unit rate", double_speed.as_slice(), 10.1),
+                ("longer than media", longer_than_media.as_slice(), 10.1),
+                ("truncated entry", &edit[..edit.len() - 1], 10.1),
+            ] {
+                let mut track = padded_track[8..].to_vec();
+                track.extend(make_box(b"edts", &make_box(b"elst", list)));
+                let mut movie = make_mvhd_v0(1000, 10_000);
+                movie.extend(make_box(b"trak", &track));
+                std::fs::write(&trimmed_path, wrap_mp4(&movie)).unwrap();
+                assert_eq!(
+                    probe_mp4_duration_fast(&trimmed_path),
+                    Some(expected_duration),
+                    "edit list version {version}, {case}"
+                );
+            }
         }
 
         // Fallback mvhd-only buffer when vide mdhd is absent
