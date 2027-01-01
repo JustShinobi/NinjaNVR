@@ -821,6 +821,9 @@ impl MseStreamHub {
                             }
                         }
                         Err(Some(burst)) => {
+                            // The returned burst owns what we send. Release the subscription's
+                            // copy so a client cannot pin this GOP after the cache replaces it.
+                            sub.burst = None;
                             let send_headers = !sent_init;
                             let Some(b_seq) = send_burst_bounded(&mut client_sink, burst, send_headers).await else {
                                 break;
@@ -1419,6 +1422,128 @@ mod tests {
         let active_ref = sub.active_clients.clone();
         drop(sub);
         assert_eq!(active_ref.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pump_client_session_releases_resync_gop_after_next_keyframe() {
+        use std::cell::{Cell, RefCell};
+        use std::sync::Weak;
+        use std::task::Poll;
+
+        // The Weak keeps only the Arc control block alive after Bytes drops its buffer.
+        struct TrackedFragment(Arc<Bytes>);
+
+        impl AsRef<[u8]> for TrackedFragment {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        let hub = MseStreamHub::new();
+        let stream = "synthetic_resync";
+        hub.ingest_upstream_text(stream, r#"{"type":"mse","value":"avc1.640029"}"#)
+            .await;
+        hub.ingest_upstream_binary(stream, build_test_init_segment())
+            .await;
+        hub.ingest_upstream_binary(stream, build_test_fragment(true, &[0x11]))
+            .await;
+
+        let markers = [RefCell::new(Vec::new()), RefCell::new(Vec::new())];
+        let close = [Cell::new(false), Cell::new(false)];
+        let mut clients = std::array::from_fn::<_, 2, _>(|index| {
+            // Keep only frame markers in the sink so it cannot pin a media allocation.
+            let marks = &markers[index];
+            let sink = futures_util::sink::drain().with(move |frame| {
+                if let MseClientOutFrame::Binary(bytes) = frame {
+                    marks.borrow_mut().push(bytes.last().copied());
+                }
+                std::future::ready(Ok::<_, std::convert::Infallible>(()))
+            });
+            let closed = &close[index];
+            let input = futures_util::stream::iter([Ok::<_, ()>(MseClientInFrame::Pong)]).chain(
+                futures_util::stream::poll_fn(move |_| {
+                    if closed.get() {
+                        Poll::Ready(Some(Ok(MseClientInFrame::Close)))
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            );
+            // Manual polls drain all ready packets without a scheduler yield partway through.
+            Box::pin(tokio::task::unconstrained(hub.pump_client_session(
+                sink,
+                input,
+                "synthetic",
+                stream,
+            )))
+        });
+        for (client, marks) in clients.iter_mut().zip(&markers) {
+            assert!(futures_util::poll!(client.as_mut()).is_pending());
+            assert_eq!(*marks.borrow(), [Some(0), Some(0x11)]);
+            marks.borrow_mut().clear();
+        }
+
+        let retained = |owners: &[Weak<Bytes>]| {
+            owners
+                .iter()
+                .filter_map(Weak::upgrade)
+                .fold((0, 0), |(buffers, bytes), fragment| {
+                    (buffers + 1, bytes + fragment.len())
+                })
+        };
+        let mut owners = Vec::new();
+        let mut samples = Vec::new();
+
+        // Give each client a distinct resync GOP on each round so shared buffers cannot
+        // hide accumulation. Keep the other client caught up.
+        for lagging in [0, 1, 0, 1, 0, 1] {
+            let peer = 1 - lagging;
+            for _ in 0..256 {
+                hub.ingest_upstream_binary(stream, build_test_fragment(false, &[0x22]))
+                    .await;
+            }
+            assert!(futures_util::poll!(clients[peer].as_mut()).is_pending());
+            assert_eq!(markers[peer].borrow().len(), 256);
+            markers[peer].borrow_mut().clear();
+
+            let resync_keyframe = Arc::new(build_test_fragment(true, &vec![0x33; 128 * 1024]));
+            let owner = Arc::downgrade(&resync_keyframe);
+            let tracked = Bytes::from_owner(TrackedFragment(resync_keyframe));
+            assert!(hub.ingest_upstream_binary(stream, tracked).await);
+            assert!(futures_util::poll!(clients[lagging].as_mut()).is_pending());
+            assert_eq!(*markers[lagging].borrow(), [Some(0x33)]);
+            assert!(
+                owner.upgrade().is_some(),
+                "the current GOP still owns the keyframe"
+            );
+            owners.push(owner);
+
+            assert!(
+                hub.ingest_upstream_binary(stream, build_test_fragment(true, &[0x44]))
+                    .await
+            );
+            hub.ingest_upstream_binary(stream, build_test_fragment(false, &[0x55]))
+                .await;
+            for (client, marks) in clients.iter_mut().zip(&markers) {
+                assert!(futures_util::poll!(client.as_mut()).is_pending());
+                assert_eq!(*marks.borrow(), [Some(0x33), Some(0x44), Some(0x55)]);
+                marks.borrow_mut().clear();
+            }
+            samples.push(retained(&owners));
+        }
+
+        for (client, closed) in clients.iter_mut().zip(&close) {
+            closed.set(true);
+            assert!(futures_util::poll!(client.as_mut()).is_ready());
+            samples.push(retained(&owners));
+        }
+        hub.shutdown().await;
+        eprintln!("Retained resync buffers and fragment bytes: {samples:?}");
+        assert_eq!(
+            samples,
+            [(0, 0); 8],
+            "superseded resync buffers must be released while clients are still open"
+        );
     }
 
     #[tokio::test]
