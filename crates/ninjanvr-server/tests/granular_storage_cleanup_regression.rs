@@ -1915,7 +1915,12 @@ mod export_cleanup {
                 &config,
                 format!(
                     "database:\n  path: {}\nauth:\n  enabled: true\n  hash_iterations: 1000\n\
-                     mqtt:\n  enabled: false\ncameras:\n  {CAMERA}:\n    enabled: false\n",
+                     mqtt:\n  enabled: false\ncameras:\n  {CAMERA}:\n    enabled: false\n\
+                     \x20   record:\n      continuous: {{days: 1}}\n\
+                     \x20 {OTHER_CAMERA}:\n    enabled: false\n    record:\n\
+                     \x20     continuous: {{days: 60}}\n\
+                     \x20     alerts: {{retain: {{days: 60}}}}\n\
+                     \x20     detections: {{retain: {{days: 60}}}}\n",
                     root.join("test.db").display()
                 ),
             )
@@ -2200,7 +2205,8 @@ mod export_cleanup {
     async fn queued_export_fails_when_cleanup_removes_an_admitted_segment() {
         let fixture = Fixture::new().await;
         let state = &fixture.state;
-        let semaphore = state.export_jobs.worker_semaphore.clone();
+        let semaphore = state.share_engine.ffmpeg_semaphore.clone();
+        assert!(Arc::ptr_eq(&semaphore, &state.export_jobs.worker_semaphore));
         let permits = semaphore.available_permits().try_into().unwrap();
         let hold_worker = semaphore.acquire_many_owned(permits).await.unwrap();
         let mut updates = state.comms.subscribe_ws();
@@ -2248,6 +2254,16 @@ mod export_cleanup {
     }
 
     fn write_numbered_segment(path: &Path, first_frame: u8, frequency: u16, audio_codec: &str) {
+        write_numbered_segment_at(path, first_frame, frequency, audio_codec, "0");
+    }
+
+    fn write_numbered_segment_at(
+        path: &Path,
+        first_frame: u8,
+        frequency: u16,
+        audio_codec: &str,
+        pts_offset: &str,
+    ) {
         let filter = format!(
             "nullsrc=s=96x64:r=10,geq=lum='if(bitand(N+{first_frame},pow(2,floor(X/12))),224,32)':cb=128:cr=128"
         );
@@ -2266,7 +2282,14 @@ mod export_cleanup {
                 "yuv420p",
             ])
             .args(["-g", "40", "-bf", "2", "-sc_threshold", "0"])
-            .args(["-c:a", audio_codec, "-f", "mov"])
+            .args([
+                "-c:a",
+                audio_codec,
+                "-output_ts_offset",
+                pts_offset,
+                "-f",
+                "mov",
+            ])
             .arg(path)
             .output()
             .unwrap();
@@ -2283,8 +2306,8 @@ mod export_cleanup {
             .arg(path)
             .args([
                 "-an",
-                "-fps_mode",
-                "passthrough",
+                "-vsync",
+                "0",
                 "-pix_fmt",
                 "gray",
                 "-threads:v",
@@ -2352,7 +2375,7 @@ mod export_cleanup {
         fixture.video(body["export_id"].as_str().unwrap())
     }
 
-    fn audio_tones(path: &Path, seconds: usize) {
+    fn audio_tones(path: &Path, seconds: usize, packet_edges: usize) {
         let decoded = std::process::Command::new(resolve_ffmpeg_bin())
             .args(["-v", "error", "-xerror", "-nostdin", "-i"])
             .arg(path)
@@ -2370,7 +2393,7 @@ mod export_cleanup {
         assert!(remainder.is_empty());
         let samples: Vec<_> = samples.iter().copied().map(i16::from_le_bytes).collect();
         assert!(
-            samples.len().abs_diff(seconds * 48_000) <= 1024,
+            samples.len().abs_diff(seconds * 48_000) <= packet_edges * 1024,
             "{} decoded samples for {seconds} seconds",
             samples.len()
         );
@@ -2414,7 +2437,7 @@ mod export_cleanup {
 
         let path = export_range(&fixture, 2.0, 18.0, true).await;
         assert_eq!(read_numbered_frames(&path), (20..180).collect::<Vec<_>>());
-        audio_tones(&path, 16);
+        audio_tones(&path, 16, 1);
 
         for (start, end, frames) in [
             (2.05, 17.95, 21..180),
@@ -2464,14 +2487,54 @@ mod export_cleanup {
         write_numbered_segment(&fixture.second, 100, 800, "pcm_alaw");
         let path = export_range(&fixture, 0.0, 20.0, true).await;
         assert_eq!(read_numbered_frames(&path), (0..200).collect::<Vec<_>>());
-        audio_tones(&path, 20);
+        audio_tones(&path, 20, 1);
+    }
+
+    fn decoded_timestamps(path: &Path) -> [Vec<f64>; 2] {
+        let output = std::process::Command::new(resolve_ffmpeg_bin())
+            .args(["-v", "info", "-xerror", "-nostdin", "-copyts", "-i"])
+            .arg(path)
+            .args([
+                "-vf",
+                "showinfo",
+                "-af",
+                "ashowinfo",
+                "-vsync",
+                "0",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut tracks = [Vec::new(), Vec::new()];
+        for line in String::from_utf8_lossy(&output.stderr).lines() {
+            let Some((_, timestamp)) = line.split_once("pts_time:") else {
+                continue;
+            };
+            let track = usize::from(line.contains("Parsed_ashowinfo"));
+            tracks[track].push(
+                timestamp
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        tracks
     }
 
     #[tokio::test]
     async fn export_range_keeps_later_content_aligned_across_unrecorded_time() {
         let fixture = Fixture::new().await;
-        write_numbered_segment(&fixture.first, 0, 400, "aac");
-        write_numbered_segment(&fixture.second, 100, 800, "aac");
+        write_numbered_segment_at(&fixture.first, 0, 400, "aac", "5");
+        write_numbered_segment_at(&fixture.second, 100, 800, "aac", "7");
         let db = &fixture.state.db;
         let mut second = db
             .query_recordings(CAMERA, START + 11.0, START + 20.0)
@@ -2485,16 +2548,116 @@ mod export_cleanup {
         second.end_time += 2.0;
         db.insert_recording(&second).unwrap();
 
-        let path = export_range(&fixture, 2.0, 18.0, false).await;
+        let path = export_range(&fixture, 2.0, 18.0, true).await;
         assert_eq!(
             read_numbered_frames(&path),
             (20..100).chain(100..160).collect::<Vec<_>>()
         );
 
+        let [first_video, first_audio] = decoded_timestamps(&fixture.first);
+        let [second_video, second_audio] = decoded_timestamps(&fixture.second);
+        assert!(
+            first_video[0] >= 5.0 && first_audio[0] > 4.9,
+            "first input PTS: video {}, audio {}",
+            first_video[0],
+            first_audio[0]
+        );
+        assert!(
+            second_video[0] >= 7.0 && second_audio[0] > 6.9,
+            "second input PTS: video {}, audio {}",
+            second_video[0],
+            second_audio[0]
+        );
+
+        let [video, audio] = decoded_timestamps(&path);
+        assert_eq!(video.len(), 140);
+        let video_origin = video[0];
+        for (time, expected) in video.iter().zip((0..80).chain(100..160)) {
+            assert!(
+                (time - video_origin - f64::from(expected) / 10.0).abs() < 0.002,
+                "incorrect video PTS {time} for tick {expected}"
+            );
+        }
+        // AAC packets straddling the join can extend the audible edge by a
+        // packet. The second audio run must still start with the second video run.
+        let audio_resume = audio
+            .windows(2)
+            .find(|pair| pair[1] - pair[0] > 1.0)
+            .unwrap()[1];
+        assert!((audio[0] - video_origin).abs() <= 0.05);
+        assert!(
+            (audio_resume - video[80]).abs() <= 0.05,
+            "audio resumes at {audio_resume}, video at {}",
+            video[80]
+        );
+        audio_tones(&path, 14, 2);
+
         let (status, body) = post_export_range(&fixture, 10.2, 11.8, false).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let (status, body) = post_export_range(&fixture, 0.025, 0.045, true).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    #[tokio::test]
+    async fn alert_backup_of_two_segments_copies_the_complete_clip() {
+        let fixture = Fixture::new().await;
+        let path = ninjanvr_media::backup_alert_clip(
+            &fixture.state.db,
+            &fixture.state.media_dir,
+            &fixture.root.join("backup"),
+            CAMERA,
+            "synthetic",
+            START + 2.0,
+            START + 18.0,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decoded_frames(&path), 200);
+    }
+
+    #[tokio::test]
+    async fn alert_backup_does_not_publish_partial_recordings() {
+        let mut outcomes = Vec::new();
+        for missing in [true, false] {
+            let fixture = Fixture::new().await;
+            let target = fixture.root.join("backup");
+            let original = std::fs::read(&fixture.first).unwrap();
+            if missing {
+                std::fs::remove_file(&fixture.second).unwrap();
+            } else {
+                std::fs::write(&fixture.second, b"synthetic invalid MP4").unwrap();
+            }
+            let result = ninjanvr_media::backup_alert_clip(
+                &fixture.state.db,
+                &fixture.state.media_dir,
+                &target,
+                CAMERA,
+                "synthetic",
+                START,
+                START + 20.0,
+                None,
+                true,
+            )
+            .await;
+            assert_eq!(std::fs::read(&fixture.first).unwrap(), original);
+            assert_eq!(
+                fixture
+                    .state
+                    .db
+                    .query_recordings(CAMERA, START, START + 20.0)
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert!(fixture.state.db.get_event("favorite").unwrap().is_some());
+            let files = std::fs::read_dir(target.join("1970-01-01"))
+                .unwrap()
+                .count();
+            outcomes.push((missing, result.is_ok(), files));
+        }
+        assert_eq!(outcomes, [(true, false, 0), (false, false, 0)]);
     }
 
     #[tokio::test]

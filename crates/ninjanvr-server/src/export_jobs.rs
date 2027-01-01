@@ -86,6 +86,10 @@ impl Drop for ExportReservation {
     }
 }
 
+pub(crate) fn processing_timeout(seconds: f64) -> Duration {
+    Duration::from_secs((seconds.ceil() as u64).saturating_mul(2).clamp(600, 7200))
+}
+
 impl Default for ExportJobManager {
     fn default() -> Self {
         Self::new(2)
@@ -94,10 +98,14 @@ impl Default for ExportJobManager {
 
 impl ExportJobManager {
     pub fn new(max_concurrent_jobs: usize) -> Self {
+        Self::with_worker_semaphore(Arc::new(Semaphore::new(max_concurrent_jobs.max(1))))
+    }
+
+    pub(crate) fn with_worker_semaphore(worker_semaphore: Arc<Semaphore>) -> Self {
         Self {
             jobs: Arc::new(RwLock::new(BTreeMap::new())),
             reserved: Arc::new(RwLock::new(HashSet::new())),
-            worker_semaphore: Arc::new(Semaphore::new(max_concurrent_jobs.max(1))),
+            worker_semaphore,
         }
     }
 
@@ -508,6 +516,13 @@ impl HistoricalFrameCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processing_budget_scales_and_caps_without_changing_the_requested_range() {
+        assert_eq!(processing_timeout(60.0), Duration::from_secs(600));
+        assert_eq!(processing_timeout(601.25), Duration::from_secs(1204));
+        assert_eq!(processing_timeout(86_400.0), Duration::from_secs(7200));
+    }
 
     #[test]
     fn late_worker_callbacks_cannot_overwrite_terminal_jobs() {

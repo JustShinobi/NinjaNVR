@@ -4669,10 +4669,9 @@ pub async fn backup_alert_clip(
     let media_dir_prep = media_dir.to_path_buf();
     let day_dir_prep = day_dir.clone();
     let cam_prep = camera.to_string();
-    let out_mp4_prep = out_mp4.clone();
     let tmp_mp4_prep = tmp_mp4.clone();
     let list_path_prep = list_path.clone();
-    let existing_paths = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>> {
+    let remux = tokio::task::spawn_blocking(move || -> Result<bool> {
         std::fs::create_dir_all(&day_dir_prep).with_context(|| {
             format!(
                 "failed to create alert backup dir {}",
@@ -4683,78 +4682,78 @@ pub async fn backup_alert_clip(
         if segments.is_empty() {
             segments = db_prep.query_recordings(&cam_prep, start_time - 15.0, end_time + 15.0)?;
         }
-        let canon_media_dir = std::fs::canonicalize(&media_dir_prep).ok();
-        let existing_paths: Vec<PathBuf> = segments
-            .iter()
-            .filter_map(|s| {
-                let local = if let Some(rel) = strip_media_root(&s.path) {
-                    media_dir_prep.join(rel)
-                } else {
-                    PathBuf::from(&s.path)
-                };
-                let lmeta = std::fs::symlink_metadata(&local).ok()?;
-                if !lmeta.file_type().is_file() {
-                    return None;
-                }
-                let canon = std::fs::canonicalize(&local).ok()?;
-                if let Some(ref root_c) = canon_media_dir
-                    && !canon.starts_with(root_c)
-                {
-                    return None;
-                }
-                Some(canon)
-            })
-            .collect();
+        let canon_media_dir = std::fs::canonicalize(&media_dir_prep)?;
+        let mut paths = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let local = strip_media_root(&segment.path).map_or_else(
+                || PathBuf::from(&segment.path),
+                |rel| media_dir_prep.join(rel),
+            );
+            let meta = std::fs::symlink_metadata(&local)
+                .with_context(|| format!("missing alert backup recording for {cam_prep}"))?;
+            let canon = std::fs::canonicalize(&local)?;
+            if !meta.file_type().is_file() || !canon.starts_with(&canon_media_dir) {
+                anyhow::bail!("invalid alert backup recording for {cam_prep}");
+            }
+            paths.push(canon);
+        }
 
-        let Some(first_src) = existing_paths.first() else {
+        let Some(first_src) = paths.first() else {
             anyhow::bail!("no recording segments found to back up for {cam_prep}");
         };
-
-        if existing_paths.len() == 1 {
+        if paths.len() == 1 {
             copy_file_via_nofollow(first_src, &tmp_mp4_prep).with_context(|| {
                 format!("failed to copy alert clip to {}", tmp_mp4_prep.display())
             })?;
-            std::fs::rename(&tmp_mp4_prep, &out_mp4_prep).with_context(|| {
-                format!("failed to copy alert clip to {}", out_mp4_prep.display())
-            })?;
-        } else {
-            let mut list_content = String::new();
-            for p in &existing_paths {
-                if let Some(line) = format_ffmpeg_concat_file_line(p) {
-                    list_content.push_str(&line);
-                }
-            }
-            let mut lf = create_new_file_nofollow(&list_path_prep).with_context(|| {
-                format!("failed to write concat list {}", list_path_prep.display())
-            })?;
-            std::io::Write::write_all(&mut lf, list_content.as_bytes()).with_context(|| {
-                format!("failed to write concat list {}", list_path_prep.display())
-            })?;
+            return Ok(false);
         }
-        Ok(existing_paths)
+
+        let mut list_content = String::new();
+        for p in paths {
+            let line = format_ffmpeg_concat_file_line(&p)
+                .context("invalid path in alert backup concat list")?;
+            list_content.push_str(&line);
+        }
+        let mut lf = create_new_file_nofollow(&list_path_prep)
+            .with_context(|| format!("failed to write concat list {}", list_path_prep.display()))?;
+        std::io::Write::write_all(&mut lf, list_content.as_bytes())
+            .with_context(|| format!("failed to write concat list {}", list_path_prep.display()))?;
+        Ok(true)
     })
     .await
     .context("alert backup preparation task panicked")??;
 
-    let remux_needed_fallback = if existing_paths.len() > 1 {
-        let dur = if (end_time - start_time).is_finite() {
-            (end_time - start_time).clamp(10.0, 3600.0)
-        } else {
-            10.0
-        };
-        let ff_args = build_mp4_export_ffmpeg_args(&list_path, 0.0, dur, true, &tmp_mp4);
-        let ffmpeg_bin = resolve_ffmpeg_bin();
-        let mut cmd = Command::new(&ffmpeg_bin);
-        cmd.args(&ff_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let remux_ok = cmd.status().await.is_ok_and(|st| st.success());
-        !remux_ok
-    } else {
-        false
-    };
+    if remux {
+        // Backups preserve the complete selected files. A time limit on the
+        // output timeline can discard later files when the first starts early.
+        let mut args = [
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        args.push(sanitize_ffmpeg_path_arg(&list_path));
+        args.extend(["-map", "0:v:0", "-map", "0:a?", "-c", "copy"].map(str::to_string));
+        append_mp4_export_output(&mut args, &tmp_mp4);
+        let ffmpeg = resolve_ffmpeg_bin();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(7_200),
+            run_ffmpeg_export_with_progress(&ffmpeg, &args, &tmp_mp4, 0.0, &cancelled, None),
+        )
+        .await
+        .context("alert backup remux timed out")?;
+        if !status {
+            anyhow::bail!("failed to remux all selected recordings for alert backup");
+        }
+    }
 
     let media_dir_fin = media_dir.to_path_buf();
     let day_dir_fin = day_dir.clone();
@@ -4764,27 +4763,17 @@ pub async fn backup_alert_clip(
     let thumb_rel_owned = thumb_rel.map(|s| s.to_string());
     tokio::task::spawn_blocking(move || -> Result<PathBuf> {
         let _ = std::fs::remove_file(&list_path_fin);
-        if existing_paths.len() > 1 {
-            let valid_tmp = !remux_needed_fallback
-                && std::fs::symlink_metadata(&tmp_mp4_fin)
-                    .is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
-            if valid_tmp {
-                std::fs::rename(&tmp_mp4_fin, &out_mp4_fin).with_context(|| {
-                    format!(
-                        "failed to publish alert backup clip to {}",
-                        out_mp4_fin.display()
-                    )
-                })?;
-            } else {
-                let _ = std::fs::remove_file(&tmp_mp4_fin);
-                copy_file_via_nofollow(&existing_paths[0], &tmp_mp4_fin).with_context(|| {
-                    format!("failed to copy alert clip to {}", tmp_mp4_fin.display())
-                })?;
-                std::fs::rename(&tmp_mp4_fin, &out_mp4_fin).with_context(|| {
-                    format!("failed to copy alert clip to {}", out_mp4_fin.display())
-                })?;
-            }
+        if !std::fs::symlink_metadata(&tmp_mp4_fin)
+            .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
+        {
+            anyhow::bail!("alert backup clip is missing or empty");
         }
+        std::fs::rename(&tmp_mp4_fin, &out_mp4_fin).with_context(|| {
+            format!(
+                "failed to publish alert backup clip to {}",
+                out_mp4_fin.display()
+            )
+        })?;
 
         if include_snapshot && let Some(ref t_rel) = thumb_rel_owned {
             let canon_media_dir = std::fs::canonicalize(&media_dir_fin).ok();
@@ -4885,6 +4874,8 @@ pub fn build_mp4_export_ffmpeg_args_with_privacy(
     args
 }
 
+const EXPORT_VIDEO_THREADS: &str = "2";
+
 fn mp4_export_input_args(list_file: &Path, trim_offset: f64, target_dur: f64) -> Vec<String> {
     let mut args = vec![
         "-y".to_string(),
@@ -4901,6 +4892,10 @@ fn mp4_export_input_args(list_file: &Path, trim_offset: f64, target_dur: f64) ->
         3.0
     };
     args.extend([
+        "-threads:v".to_string(),
+        EXPORT_VIDEO_THREADS.to_string(),
+        "-filter_threads".to_string(),
+        "1".to_string(),
         "-f".to_string(),
         "concat".to_string(),
         "-safe".to_string(),
@@ -5621,6 +5616,8 @@ fn build_mp4_export_transcode_args(
     args.extend([
         "-c:v".to_string(),
         "libx264".to_string(),
+        "-threads:v".to_string(),
+        EXPORT_VIDEO_THREADS.to_string(),
         "-preset".to_string(),
         "veryfast".to_string(),
         "-crf".to_string(),
@@ -5638,10 +5635,11 @@ fn build_mp4_export_transcode_args(
     } else {
         args.push("-an".to_string());
     }
-    // Keep source timestamps across gaps and at fractional-frame cuts.
+    // FFmpeg 5.0 supports passthrough via -vsync 0. The per-stream
+    // -fps_mode spelling requires a newer version.
     args.extend([
-        "-fps_mode:v".to_string(),
-        "passthrough".to_string(),
+        "-vsync".to_string(),
+        "0".to_string(),
         "-enc_time_base:v".to_string(),
         "1:1000000".to_string(),
     ]);
@@ -8578,8 +8576,26 @@ cameras:
 
         let seg1_path = rec_dir.join("00.00.mp4");
         let seg2_path = rec_dir.join("00.10.mp4");
-        std::fs::write(&seg1_path, b"seg_1_payload_bytes").unwrap();
-        std::fs::write(&seg2_path, b"seg_2_payload_bytes").unwrap();
+        let encoded = std::process::Command::new(resolve_ffmpeg_bin())
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=96x64:rate=10",
+            ])
+            .args(["-t", "10", "-c:v", "libx264", "-threads:v", "1"])
+            .arg(&seg1_path)
+            .output()
+            .unwrap();
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+        std::fs::copy(&seg1_path, &seg2_path).unwrap();
         let snap1_path = media_dir.join("clips/review/snap1.webp");
         let snap2_path = media_dir.join("clips/review/snap2.webp");
         std::fs::write(&snap1_path, b"snap_1_webp").unwrap();

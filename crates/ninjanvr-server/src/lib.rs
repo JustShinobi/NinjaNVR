@@ -7817,18 +7817,30 @@ async fn api_export_create(
             format!("{camera}_{s_us}us_{e_us}us-{:08x}", rand::random::<u32>())
         }
     };
+    let processing_timeout = export_jobs::processing_timeout(end - start);
     let sync_sem_permit = if !run_async {
-        let Ok(permit) = state.share_engine.ffmpeg_semaphore.acquire().await else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "success": false,
-                    "message": "Export worker pool unavailable"
-                })),
+        match tokio::time::timeout(
+            processing_timeout,
+            state.export_jobs.worker_semaphore.acquire(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Some(permit),
+            Ok(Err(_)) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"success": false, "message": "Export worker pool unavailable"})),
+                )
+                    .into_response();
+            }
+            Err(_) => return (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(
+                    json!({"success": false, "message": "Timed out waiting for an export worker"}),
+                ),
             )
-                .into_response();
-        };
-        Some(permit)
+                .into_response(),
+        }
     } else {
         None
     };
@@ -7998,13 +8010,19 @@ async fn api_export_create(
                 .clone()
                 .acquire_owned();
             let _worker_permit = tokio::select! {
-                res = permit_fut => {
-                    match res {
-                        Ok(p) => p,
-                        Err(_) => {
+                res = tokio::time::timeout(processing_timeout, permit_fut) => {
+                    let permit = match res {
+                        Ok(Ok(permit)) => Ok(permit),
+                        Ok(Err(_)) => Err("Export worker pool shut down"),
+                        Err(_) => Err("Timed out waiting for an export worker"),
+                    };
+                    match permit {
+                        Ok(permit) => permit,
+                        Err(message) => {
+                            drop(guard);
                             if let Some(snap) = bg_state.export_jobs.mark_failed(
                                 &bg_id,
-                                "Export worker pool shut down".to_string(),
+                                message.to_string(),
                                 unix_now() as f64,
                             ) {
                                 emit_export_job_ws(&bg_state, &snap);
@@ -8039,11 +8057,8 @@ async fn api_export_create(
                 }
             });
 
-            let adaptive_timeout_secs = ((end - start).ceil() as u64)
-                .saturating_mul(2)
-                .clamp(600, 7200);
             let export_res = tokio::time::timeout(
-                Duration::from_secs(adaptive_timeout_secs),
+                processing_timeout,
                 build_mp4_export_with_selection(
                     Mp4ExportRequest {
                         db: &bg_state.db,
@@ -8123,7 +8138,7 @@ async fn api_export_create(
     let media_dir_clone = state.media_dir.clone();
     let id_clone = id.clone();
     let export_res = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
+        processing_timeout,
         build_mp4_export_with_progress(Mp4ExportRequest {
             db: &db_clone,
             media_dir: &media_dir_clone,
@@ -13578,7 +13593,9 @@ pub async fn new_app_state(
         latest_yuv_frames,
         preview_frames: preview_frame_store,
         historical_frames: export_jobs::HistoricalFrameCache::default(),
-        export_jobs: export_jobs::ExportJobManager::default(),
+        export_jobs: export_jobs::ExportJobManager::with_worker_semaphore(Arc::clone(
+            &share_engine.ffmpeg_semaphore,
+        )),
         lazy_snapshot_cache,
         mse_hub,
         activity_ledger,
