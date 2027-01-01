@@ -2875,7 +2875,8 @@ impl NinjaDatabase {
         } else {
             requested_limit.min(MAX_DB_SCAN_ROWS)
         };
-        bind_vals.push(rusqlite::types::Value::Integer(sql_scan_limit as i64));
+        // One lookahead row distinguishes the scan boundary from end of data.
+        bind_vals.push(rusqlite::types::Value::Integer((sql_scan_limit + 1) as i64));
         sql.push_str(&format!(
             " ORDER BY start_time DESC, id DESC LIMIT ?{}",
             bind_vals.len()
@@ -2945,12 +2946,15 @@ impl NinjaDatabase {
         })?;
 
         let mut page = EventPage::default();
+        let mut scan_cursor = None;
+        let mut filled_cursor = None;
         for (index, row) in rows.enumerate() {
-            let (mut cursor, item) = row?;
-            // A bounded scan can end on a row that did not pass post-filtering.
-            if index + 1 == sql_scan_limit {
-                page.next_cursor = cursor.take();
+            let (cursor, item) = row?;
+            if index == sql_scan_limit {
+                page.next_cursor = filled_cursor.or(scan_cursor);
+                break;
             }
+            scan_cursor = cursor;
             if let Some(ref zones) = capped_zones
                 && !json_array_matches_any(&item["zones"], zones, false)
             {
@@ -2978,12 +2982,13 @@ impl NinjaDatabase {
                     continue;
                 }
             }
-            page.events.push(item);
-            if page.events.len() >= requested_limit {
-                if cursor.is_some() {
-                    page.next_cursor = cursor;
-                }
+            if page.events.len() == requested_limit {
+                page.next_cursor = filled_cursor;
                 break;
+            }
+            page.events.push(item);
+            if page.events.len() == requested_limit {
+                filled_cursor = scan_cursor.take();
             }
         }
         Ok(page)
@@ -14186,6 +14191,30 @@ mod tests {
             .unwrap();
         assert_eq!(revs.len(), 4);
 
+        let exact = EventFilter {
+            limit: Some(150),
+            ..Default::default()
+        };
+        db.lock_conn()
+            .execute_batch(
+                r#"WITH RECURSIVE seq(i) AS (
+                       SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 142
+                   )
+                   INSERT INTO event
+                       (id, camera, label, start_time, zones, has_clip, has_snapshot,
+                        retain_indefinitely, data)
+                   SELECT 'moving_' || i, 'front_door', 'car', 1500,
+                          '[]', 0, 0, 0, '{}'
+                   FROM seq"#,
+            )
+            .unwrap();
+        let page = db.query_event_page(&exact, false, None, None).unwrap();
+        assert_eq!(page.events.len(), 150);
+        assert!(page.next_cursor.is_none());
+        db.lock_conn()
+            .execute("DELETE FROM event WHERE start_time = 1500", [])
+            .unwrap();
+
         // Stationary rows can use up the bounded candidate scan before the
         // first moving result. Resume at the scan boundary even on an empty page.
         db.lock_conn()
@@ -14206,6 +14235,14 @@ mod tests {
             limit: Some(5),
             ..Default::default()
         };
+        let others = EventFilter {
+            after: Some(2_000.0),
+            ..moving.clone()
+        };
+        let end = db.query_event_page(&others, false, None, None).unwrap();
+        assert!(end.events.is_empty());
+        assert!(end.next_cursor.is_none());
+
         let first = db.query_event_page(&moving, false, None, None).unwrap();
         assert!(first.events.is_empty());
         let resume = first.next_cursor.expect("bounded scan must be resumable");

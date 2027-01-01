@@ -22,6 +22,7 @@ import {
   reconcileDeletedFaceProfile,
   reconcileEventMutation,
 } from "../utils/operationalFeed";
+import { collectExploreEvents, useExploreHistory, type SubscribeToEventUpdates } from "../utils/exploreHistory";
 import { useTwoStepConfirm } from "./settings/vision/useTwoStepConfirm";
 import {
   BatchFaceProgress,
@@ -111,25 +112,16 @@ interface ExploreWorkspaceProps {
     patch: EventMutationPatch
   ) => void;
   userRole?: string;
+  subscribeToEventUpdates?: SubscribeToEventUpdates;
+  deletedEventIds?: ReadonlySet<string>;
 }
 
 const EXPLORE_PAGE_STEP = 50;
-
-interface ExplorePage {
-  events: EventItem[];
-  next_cursor: string | null;
-}
-
-interface ExploreHistory {
-  url: string;
-  events: EventItem[];
-  nextCursor: string | null;
-  newestStart: number;
-}
+const NO_DELETED_EVENTS: ReadonlySet<string> = new Set();
 
 export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
   cameraNames,
-  filteredEvents,
+  filteredEvents: events,
   exportsList = [],
   onOpenExport,
   exploreQuery,
@@ -146,56 +138,58 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
   eventViewMode,
   setEventViewMode,
   handleEventRetain: retainEvent,
-  handleEventDelete: deleteEvent,
+  handleEventDelete,
   setSyncMasterTs,
   switchTab,
   notify,
   onReconcileEvents: reconcileParentEvents,
   userRole = "admin",
+  subscribeToEventUpdates,
+  deletedEventIds = NO_DELETED_EVENTS,
 }) => {
   const { t, locale } = useI18n();
   const isPt = locale === "pt";
   const isViewer = userRole === "viewer" || userRole === "read_only";
   const isAdmin = userRole === "admin";
-  const [loadingOlder, setLoadingOlder] = React.useState(false);
-  const [historyError, setHistoryError] = React.useState(false);
   const { isArmed, confirmOrArm, clearArmed } = useTwoStepConfirm(3000);
   const [exploreDateFilter, setExploreDateFilter] = React.useState("");
-  const [history, setHistory] = React.useState<ExploreHistory | null>(null);
-  const historyController = React.useRef<AbortController | null>(null);
+  const [visibleLimit, setVisibleLimit] = React.useState<number>(EXPLORE_PAGE_STEP);
+  const advanceVisibleLimit = () => setVisibleLimit((limit) => limit + EXPLORE_PAGE_STEP);
+  const historyUrl = buildEventsFeedUrl(exploreDateFilter, 150, {
+    page: true,
+    camera: exploreCamera,
+    label: exploreLabel,
+    retainedOnly: exploreRetainedOnly,
+  });
+  const history = useExploreHistory(historyUrl, exploreCamera, subscribeToEventUpdates, events);
+  const loadingOlder = history.status === "loading";
+  const historyError = history.status === "error";
 
   const onReconcileEvents = reconcileParentEvents
     ? (ids: string | ReadonlyArray<string>, patch: EventMutationPatch) => {
-        setHistory((prev) =>
-          prev && {
-            ...prev,
-            events: reconcileEventMutation({ events: prev.events, selectedEvent: null }, ids, patch).events,
-          }
-        );
+        history.patch(ids, patch);
         reconcileParentEvents(ids, patch);
       }
     : undefined;
 
   const handleEventRetain = async (event: EventItem) => {
     if (await retainEvent(event)) {
-      setHistory((prev) => prev && {
-        ...prev,
-        events: reconcileEventMutation(
-          { events: prev.events, selectedEvent: null },
-          event.id,
-          { retainIndefinitely: !event.retain_indefinitely }
-        ).events,
-      });
+      history.patch(event.id, { retainIndefinitely: !event.retain_indefinitely });
     }
   };
 
-  const handleEventDelete = async (id: string) => {
-    if (await deleteEvent(id)) {
-      setHistory((prev) => prev && { ...prev, events: prev.events.filter((event) => event.id !== id) });
+  const selectedObservation = selectedEvent && history.records.get(selectedEvent.id);
+  const lastSelectedObservation = React.useRef(selectedObservation);
+  React.useEffect(() => {
+    const changed = selectedObservation !== lastSelectedObservation.current;
+    lastSelectedObservation.current = selectedObservation;
+    if (selectedEvent && deletedEventIds.has(selectedEvent.id)) {
+      setSelectedEvent(null);
+    } else if (changed && selectedObservation && selectedObservation.event !== selectedEvent) {
+      setSelectedEvent(selectedObservation.event);
     }
-  };
+  }, [selectedEvent, selectedObservation, deletedEventIds, setSelectedEvent]);
 
-  const [visibleLimit, setVisibleLimit] = React.useState<number>(EXPLORE_PAGE_STEP);
   const [showForensic, setShowForensic] = React.useState(false);
   const [eventNoteDraft, setEventNoteDraft] = React.useState("");
   const [aiVerifyBusy, setAiVerifyBusy] = React.useState(false);
@@ -836,72 +830,14 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
     SavedExploreFilterPreset[]
   >(() => triageController.loadFilterPresets("explore"));
 
-  const historyUrl = buildEventsFeedUrl(exploreDateFilter, 150, {
-    page: true,
-    camera: exploreCamera,
-    label: exploreLabel,
-    retainedOnly: exploreRetainedOnly,
-  });
-  const currentHistory = history?.url === historyUrl ? history : null;
-
-  const loadHistory = React.useCallback(async (cursor: string | null, signal: AbortSignal) => {
-    setLoadingOlder(true);
-    setHistoryError(false);
-    try {
-      const url = cursor ? `${historyUrl}&cursor=${encodeURIComponent(cursor)}` : historyUrl;
-      const response = await fetch(url, { credentials: "include", signal });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const page: ExplorePage = await response.json();
-      if (!Array.isArray(page.events) ||
-          !(page.next_cursor === null || typeof page.next_cursor === "string")) {
-        throw new Error("Invalid event page");
-      }
-      if (!signal.aborted) {
-        setHistory((prev) => {
-          if (!cursor || prev?.url !== historyUrl) {
-            return {
-              url: historyUrl,
-              events: page.events,
-              nextCursor: page.next_cursor,
-              newestStart: page.events[0]?.start_time ?? -Infinity,
-            };
-          }
-          const known = new Set(prev.events.map((event) => event.id));
-          return {
-            ...prev,
-            events: [...prev.events, ...page.events.filter((event) => !known.has(event.id))],
-            nextCursor: page.next_cursor,
-          };
-        });
-        if (cursor) setVisibleLimit((limit) => limit + EXPLORE_PAGE_STEP);
-      }
-    } catch {
-      if (!signal.aborted) setHistoryError(true);
-    } finally {
-      if (!signal.aborted) setLoadingOlder(false);
-    }
-  }, [historyUrl]);
-
-  React.useEffect(() => {
-    const controller = new AbortController();
-    historyController.current = controller;
-    setHistory(null);
-    void loadHistory(null, controller.signal);
-    return () => controller.abort();
-  }, [loadHistory]);
-
   const baseExploreEvents = React.useMemo(() => {
-    if (!currentHistory) return exploreDateFilter ? [] : filteredEvents;
     const bounds = parseOperationalDateBoundsSec(exploreDateFilter);
     const q = exploreQuery.trim().toLowerCase();
-    const loadedIds = new Set(currentHistory.events.map((event) => event.id));
-    const liveEvents = exploreDateFilter
-      ? []
-      : filteredEvents.filter((event) =>
-          event.start_time > currentHistory.newestStart && !loadedIds.has(event.id)
-        );
-    return [...liveEvents, ...currentHistory.events].filter((ev) => {
+    const fallback = !history.hasPage && !exploreDateFilter ? events : [];
+    return collectExploreEvents(history.records, fallback, deletedEventIds).filter((ev) => {
       if (!matchesOperationalDateBounds(ev, bounds)) return false;
+      if (exploreCamera !== "all" && ev.camera !== exploreCamera) return false;
+      if (exploreLabel !== "all" && ev.label !== exploreLabel) return false;
       if (exploreRetainedOnly && !ev.retain_indefinitely) return false;
       if (q) {
         const attrs = Array.isArray(ev.data?.attributes)
@@ -915,7 +851,10 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
       }
       return true;
     });
-  }, [filteredEvents, currentHistory, exploreDateFilter, exploreRetainedOnly, exploreQuery]);
+  }, [
+    history.records, history.hasPage, deletedEventIds,
+    events, exploreDateFilter, exploreCamera, exploreLabel, exploreRetainedOnly, exploreQuery,
+  ]);
 
   const availableZones = React.useMemo(() => {
     const set = new Set<string>();
@@ -1334,6 +1273,24 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
             </div>
           )}
           <div className="nvr-scroll-y">
+            {historyError && (
+              <div style={{ padding: "10px 12px", textAlign: "center" }}>
+                <p role="alert">{isPt ? "Falha ao carregar eventos." : "Could not load events."}</p>
+                <button
+                  type="button"
+                  className="nvr-btn mono sm"
+                  data-testid="explore-load-older-server"
+                  onClick={() => history.loadMore(advanceVisibleLimit)}
+                >
+                  {isPt ? "Tentar novamente" : "Retry"}
+                </button>
+              </div>
+            )}
+            {loadingOlder && (
+              <p role="status" style={{ padding: "10px 12px", textAlign: "center" }}>
+                {isPt ? "Carregando histórico..." : "Loading history..."}
+              </p>
+            )}
             {pagedEvents.map((ev) => {
               const topScore = Math.round(resolveFiniteEventScore(ev, 0.85) * 100);
               const isSelected = selectedEvent?.id === ev.id;
@@ -1563,7 +1520,7 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
                   type="button"
                   className="nvr-btn mono"
                   data-testid="explore-load-more"
-                  onClick={() => setVisibleLimit((prev) => prev + EXPLORE_PAGE_STEP)}
+                  onClick={advanceVisibleLimit}
                 >
                   {isPt
                     ? `Mostrar mais 50 (${remainingEventsCount} restantes)`
@@ -1571,33 +1528,19 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
                 </button>
               </div>
             )}
-            {remainingEventsCount === 0 &&
-              (currentHistory?.nextCursor || historyError || loadingOlder) && (
+            {!historyError && !loadingOlder && remainingEventsCount === 0 && history.nextCursor && (
                 <div style={{ padding: "10px 12px", textAlign: "center" }}>
-                  {historyError && (
-                    <p role="alert">
-                      {isPt ? "Falha ao carregar eventos." : "Could not load events."}
-                    </p>
-                  )}
-                  <button
-                    type="button"
-                    className="nvr-btn mono sm"
-                    data-testid="explore-load-older-server"
-                    disabled={loadingOlder}
-                    onClick={() => {
-                      const signal = historyController.current?.signal;
-                      if (signal && !loadingOlder) void loadHistory(currentHistory?.nextCursor ?? null, signal);
-                    }}
-                  >
-                    {loadingOlder
-                      ? isPt ? "Carregando histórico..." : "Loading history..."
-                      : historyError
-                        ? isPt ? "Tentar novamente" : "Retry"
-                        : isPt ? "Carregar mais antigos do servidor" : "Load older from server"}
-                  </button>
+                    <button
+                      type="button"
+                      className="nvr-btn mono sm"
+                      data-testid="explore-load-older-server"
+                      onClick={() => history.loadMore(advanceVisibleLimit)}
+                    >
+                      {isPt ? "Carregar mais antigos do servidor" : "Load older from server"}
+                    </button>
                 </div>
               )}
-            {visibleEvents.length === 0 && !loadingOlder && (
+            {visibleEvents.length === 0 && !loadingOlder && !historyError && !history.nextCursor && (
               <div
                 style={{
                   padding: 24,
@@ -1614,7 +1557,7 @@ export const ExploreWorkspace: React.FC<ExploreWorkspaceProps> = ({
                     ? "Nenhum evento de objeto rastreado corresponde aos filtros ativos."
                     : "No tracked object events match the active filter criteria."}
                 </span>
-                {(activeExploreFilterCount > 0 || filteredEvents.length > 0) && (
+                {(activeExploreFilterCount > 0 || events.length > 0) && (
                   <button
                     type="button"
                     className="nvr-btn mono sm"

@@ -1000,21 +1000,23 @@ pub fn delete_event_with_artifacts(
     db: &NinjaDatabase,
     media_dir: &Path,
     event_id: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let existing_env = db
         .get_event(event_id)
         .ok()
         .flatten()
         .map(|ev| extract_event_envelope(&ev));
-    db.delete_event(event_id)?;
+    let deleted_count = db.delete_event(event_id)?;
     let cam_opt = existing_env
         .as_ref()
         .map(|e| e.camera.as_str())
         .filter(|s| !s.is_empty());
     let thumb_opt = existing_env.as_ref().and_then(|e| e.thumb_path.as_deref());
     cleanup_event_media_artifacts(media_dir, event_id, cam_opt, thumb_opt);
-    Ok(())
+    Ok(cam_opt.filter(|_| deleted_count > 0).map(str::to_owned))
 }
+
+type DeletedEventCameras = Vec<(String, String)>;
 
 /// Deletes a batch of events scoped to `scope` and cleans up all associated media artifacts.
 pub fn delete_events_bulk_with_artifacts(
@@ -1022,7 +1024,7 @@ pub fn delete_events_bulk_with_artifacts(
     media_dir: &Path,
     ids: &[String],
     scope: &CameraScope,
-) -> Result<std::result::Result<usize, String>> {
+) -> Result<std::result::Result<DeletedEventCameras, String>> {
     match db.delete_events_bulk_scoped(ids, scope)? {
         Ok(deleted_items) => {
             for (id, cam, thumb_opt) in &deleted_items {
@@ -1038,7 +1040,10 @@ pub fn delete_events_bulk_with_artifacts(
                     cleanup_event_media_artifacts(media_dir, id, None, None);
                 }
             }
-            Ok(Ok(deleted_items.len()))
+            Ok(Ok(deleted_items
+                .into_iter()
+                .map(|(id, camera, _)| (id, camera))
+                .collect()))
         }
         Err(forbidden_cam) => Ok(Err(forbidden_cam)),
     }
@@ -1500,7 +1505,10 @@ mod tests {
         std::fs::write(&custom_ev_thumb, b"thumb").unwrap();
         std::fs::write(&share_ev_clip, b"share").unwrap();
 
-        delete_event_with_artifacts(&db, &tmp_dir, "ev_single_1").unwrap();
+        assert_eq!(
+            delete_event_with_artifacts(&db, &tmp_dir, "ev_single_1").unwrap(),
+            Some("front_door".to_owned())
+        );
         assert!(db.get_event("ev_single_1").unwrap().is_none());
         assert!(!custom_ev_thumb.exists());
         assert!(!share_ev_clip.exists());

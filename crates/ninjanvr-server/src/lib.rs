@@ -4616,17 +4616,20 @@ async fn api_event_delete(
     {
         return err_resp.into_response();
     }
-    if let Err(err) = media_lifecycle::delete_event_with_artifacts(&state.db, &state.media_dir, &id)
-    {
-        warn!("Failed to delete event '{id}': {err}");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "success": false,
-                "message": "Failed to delete event"
-            })),
-        )
-            .into_response();
+    match media_lifecycle::delete_event_with_artifacts(&state.db, &state.media_dir, &id) {
+        Ok(Some(camera)) => publish_event_removal(&state, &id, &camera),
+        Ok(None) => {}
+        Err(err) => {
+            warn!("Failed to delete event '{id}': {err}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "success": false,
+                    "message": "Failed to delete event"
+                })),
+            )
+                .into_response();
+        }
     }
     if let Err(err) = state.share_engine.on_target_deleted(&state, None, &id) {
         warn!("Failed to revoke share links for event '{id}': {err}");
@@ -4640,6 +4643,13 @@ async fn api_event_delete(
             .into_response();
     }
     Json(json!({ "success": true })).into_response()
+}
+
+fn publish_event_removal(state: &AppState, id: &str, camera: &str) {
+    state.comms.publish_ws_only(
+        "events",
+        json!({ "type": "delete", "before": { "id": id, "camera": camera } }).to_string(),
+    );
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -4699,7 +4709,10 @@ async fn api_events_bulk_delete(
             &ids,
             &scope,
         ) {
-            Ok(Ok(_deleted)) => {
+            Ok(Ok(deleted)) => {
+                for (id, camera) in deleted {
+                    publish_event_removal(&state_for_del, &id, &camera);
+                }
                 purge_revoked_share_credits(&state_for_del);
                 Json(json!({ "success": true })).into_response()
             }

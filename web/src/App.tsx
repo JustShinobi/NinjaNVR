@@ -100,6 +100,8 @@ import {
   reconcileReviewMutation,
 } from "./utils/operationalFeed";
 
+import type { SubscribeToEventUpdates } from "./utils/exploreHistory";
+
 const SyncWorkspace = React.lazy(() =>
   import("./views/SyncWorkspace").then((m) => ({ default: m.SyncWorkspace }))
 );
@@ -389,11 +391,24 @@ export const App: React.FC = () => {
 
   // Object Explore state
   const [events, setEvents] = useState<EventItem[]>([]);
+  const [deletedEventIds, setDeletedEventIds] = useState<ReadonlySet<string>>(() => new Set());
+  const exploreEventListener = useRef<Parameters<SubscribeToEventUpdates>[0] | null>(null);
+  const subscribeToEventUpdates: SubscribeToEventUpdates = useCallback((listener) => {
+    exploreEventListener.current = listener;
+    return () => {
+      if (exploreEventListener.current === listener) exploreEventListener.current = null;
+    };
+  }, []);
   const [exploreQuery, setExploreQuery] = useState("");
   const [exploreCamera, setExploreCamera] = useState("all");
   const [exploreLabel, setExploreLabel] = useState("all");
   const [exploreRetainedOnly, setExploreRetainedOnly] = useState(false);
   const [selectedEvent, setSelectedEvent] = useState<EventItem | null>(null);
+  const removeEvent = useCallback((id: string) => {
+    setDeletedEventIds((previous) => previous.has(id) ? previous : new Set(previous).add(id));
+    setEvents((previous) => previous.filter((event) => event.id !== id));
+    setSelectedEvent((current) => current?.id === id ? null : current);
+  }, []);
   const [eventViewMode, setEventViewMode] = useState<"snapshot" | "clip">("snapshot");
 
   // Exports state
@@ -1166,7 +1181,9 @@ export const App: React.FC = () => {
           } else if (topic === "events" && msg.payload) {
             const parsed =
               typeof msg.payload === "string" ? JSON.parse(msg.payload) : msg.payload;
-            if (
+            if (parsed?.type === "delete" && typeof parsed.before?.id === "string") {
+              removeEvent(parsed.before.id);
+            } else if (
               (parsed?.type === "new" ||
                 parsed?.type === "update" ||
                 parsed?.type === "end") &&
@@ -1174,10 +1191,14 @@ export const App: React.FC = () => {
               typeof parsed?.after?.camera === "string"
             ) {
               const evItem: EventItem = parsed.after;
+              const exploreListener = exploreEventListener.current;
+              exploreListener?.(evItem.id, evItem.camera);
               setEvents((prev) => upsertBoundedEventList(prev, evItem));
-              setSelectedEvent((curr) =>
-                curr && curr.id === evItem.id ? { ...curr, ...evItem } : curr
-              );
+              if (!exploreListener) {
+                setSelectedEvent((curr) =>
+                  curr && curr.id === evItem.id ? { ...curr, ...evItem } : curr
+                );
+              }
             }
           } else if (topic === "reviews" && msg.payload) {
             const parsed =
@@ -1346,6 +1367,7 @@ export const App: React.FC = () => {
     desktopAwaitingProfile,
     appendStatsSample,
     notify,
+    removeEvent,
     setCameraActivity,
     setCleanupJob,
     setConfig,
@@ -1954,8 +1976,7 @@ export const App: React.FC = () => {
         );
         return;
       }
-      setEvents((prev) => prev.filter((x) => x.id !== id));
-      if (selectedEvent?.id === id) setSelectedEvent(null);
+      removeEvent(id);
       notify(t.common.eventDeletedToast);
       return true;
     } catch {
@@ -2008,31 +2029,6 @@ export const App: React.FC = () => {
     reviewSeverityFilter,
     reviewObjectFilter,
     reviewStatusFilter,
-  ]);
-
-  // Filtered Explore items (ExploreWorkspace manages its own independent exploreDateFilter)
-  const filteredEvents = useMemo(() => {
-    const q = exploreQuery.trim().toLowerCase();
-    return events.filter((ev) => {
-      if (exploreCamera !== "all" && ev.camera !== exploreCamera) return false;
-      if (exploreLabel !== "all" && ev.label !== exploreLabel) return false;
-      if (exploreRetainedOnly && !ev.retain_indefinitely) return false;
-      if (q) {
-        const attrs = Array.isArray(ev.data?.attributes) ? ev.data.attributes.join(" ") : "";
-        const notes = ev.data?.notes || "";
-        const hay = `${ev.id} ${ev.camera} ${ev.label} ${ev.sub_label || ""} ${(
-          ev.zones || []
-        ).join(" ")} ${attrs} ${notes}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [
-    events,
-    exploreCamera,
-    exploreLabel,
-    exploreRetainedOnly,
-    exploreQuery,
   ]);
 
   // Global keyboard shortcuts (1-7 tabs, ? cheat-sheet; Review [J/K/R/E] is owned directly by ReviewWorkspace)
@@ -2464,6 +2460,7 @@ export const App: React.FC = () => {
     setDraftPoints([]);
     workbenchSession.hydrateFromServer(null, "");
     setEvents([]);
+    setDeletedEventIds(new Set());
     setReviews([]);
     setExportsList([]);
     setLogLines([]);
@@ -3082,7 +3079,9 @@ export const App: React.FC = () => {
                 {activeTab === "explore" && (
                   <ExploreWorkspace
                     cameraNames={cameraNames}
-                    filteredEvents={filteredEvents}
+                    filteredEvents={events}
+                    deletedEventIds={deletedEventIds}
+                    subscribeToEventUpdates={subscribeToEventUpdates}
                     exportsList={exportsList}
                     onOpenExport={(ex) => {
                       setActiveExportPreview(ex);

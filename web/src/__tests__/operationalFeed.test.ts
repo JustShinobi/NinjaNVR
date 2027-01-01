@@ -20,6 +20,8 @@ import {
 
 declare const process: { env: { TZ?: string } };
 
+import { collectExploreEvents, mergeExploreEvents } from "../utils/exploreHistory";
+
 function makeEvent(overrides: Partial<EventItem> = {}): EventItem {
   return {
     id: "ev_1",
@@ -132,6 +134,35 @@ describe("operationalFeed — reviewDateFilter preservation, collection reconcil
       if (originalTimezone === undefined) delete process.env.TZ;
       else process.env.TZ = originalTimezone;
     }
+  });
+
+  test("Explore merges scoped snapshots in descending time and ID order", () => {
+    const initial = new Map([
+      ["middle", makeEvent({ id: "middle", start_time: 100, data: { notes: "old" } })],
+      ["deleted", makeEvent({ id: "deleted", start_time: 101 })],
+      ["revoked", makeEvent({ id: "revoked", start_time: 101 })],
+    ]);
+    let records = mergeExploreEvents(new Map(), initial, 1);
+    records = mergeExploreEvents(records, new Map([
+      ["middle", makeEvent({ id: "middle", start_time: 100, data: { notes: "current" } })],
+      ["z-tie", makeEvent({ id: "z-tie", start_time: 100 })],
+      ["a-tie", makeEvent({ id: "a-tie", start_time: 100 })],
+      ["delayed", makeEvent({ id: "delayed", start_time: 99 })],
+      ["revoked", null],
+    ]), 3);
+
+    records = mergeExploreEvents(records, initial, 2);
+    const deleted = new Set(["deleted"]);
+    const history = collectExploreEvents(records, [], deleted);
+    expect(history.map((event) => event.id)).toEqual(["z-tie", "middle", "a-tie", "delayed"]);
+    expect(history[1].data?.notes).toBe("current");
+
+    const staleCache = [...initial.values(), makeEvent({ id: "fallback-only", start_time: 102 })];
+    expect(collectExploreEvents(records, staleCache, deleted).map((event) => event.id))
+      .toEqual(["fallback-only", "z-tie", "middle", "a-tie", "delayed"]);
+    const subsequent = makeEvent({ id: "middle", start_time: 100, retain_indefinitely: false });
+    records = mergeExploreEvents(records, new Map([["middle", subsequent]]), 4);
+    expect(collectExploreEvents(records, [], deleted)[1]).toBe(subsequent);
   });
 
   test("reconcileEventMutation propagates plate, sub-label, note, AI Judge verdict & false-positive updates to both master list and selectedEvent", () => {

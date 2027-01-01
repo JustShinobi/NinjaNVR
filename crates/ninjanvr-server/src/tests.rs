@@ -2245,6 +2245,7 @@ async fn router_manages_reviews_events_timeline_and_exports() {
         .unwrap();
     assert_eq!(resp_ev_bulk_del.status(), StatusCode::OK);
 
+    let mut event_frames = state.comms.subscribe_ws();
     let resp_ev_del_one = app
         .clone()
         .oneshot(
@@ -2258,6 +2259,18 @@ async fn router_manages_reviews_events_timeline_and_exports() {
         .unwrap();
     assert_eq!(resp_ev_del_one.status(), StatusCode::OK);
     assert!(state.db.get_event("ev_test_1").unwrap().is_none());
+    let message = event_frames.try_recv().unwrap();
+    let frame: Value = serde_json::from_str(&message).unwrap();
+    assert_eq!(frame["topic"], "events");
+    let payload: Value = serde_json::from_str(frame["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        payload,
+        json!({"type": "delete", "before": {"id": "ev_test_1", "camera": "front_door"}})
+    );
+    assert!(
+        filter_ws_message_for_allowed_cameras(&message, Some(&["front_door".into()])).is_some()
+    );
+    assert!(filter_ws_message_for_allowed_cameras(&message, Some(&["other".into()])).is_none());
 
     let resp_tl = app
         .clone()
