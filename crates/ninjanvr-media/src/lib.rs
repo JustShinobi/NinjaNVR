@@ -4856,26 +4856,50 @@ pub fn build_mp4_export_ffmpeg_args_with_privacy(
     privacy_mask: Option<&serde_json::Value>,
     out_file: &Path,
 ) -> Vec<String> {
-    let safe_trim = if trim_offset.is_finite() && trim_offset > 0.0 {
-        trim_offset
-    } else {
-        0.0
-    };
-    let safe_dur = if target_dur.is_finite() && target_dur > 0.0 {
-        target_dur.clamp(0.1, 86_400.0)
-    } else {
-        3.0
-    };
+    if trim_offset > 0.0 || privacy_mask_is_configured(privacy_mask) {
+        return build_mp4_export_transcode_args(
+            list_file,
+            trim_offset,
+            target_dur,
+            include_audio,
+            privacy_mask,
+            out_file,
+        );
+    }
+
+    let mut args = mp4_export_input_args(list_file, 0.0, target_dur);
+    args.extend([
+        "-fflags".to_string(),
+        "+genpts+igndts".to_string(),
+        "-avoid_negative_ts".to_string(),
+        "make_zero".to_string(),
+        "-c:v".to_string(),
+        "copy".to_string(),
+        "-c:a".to_string(),
+        "copy".to_string(),
+    ]);
+    if !include_audio {
+        args.push("-an".to_string());
+    }
+    append_mp4_export_output(&mut args, out_file);
+    args
+}
+
+fn mp4_export_input_args(list_file: &Path, trim_offset: f64, target_dur: f64) -> Vec<String> {
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
     ];
-    if safe_trim > 0.05 {
-        args.push("-ss".to_string());
-        args.push(format!("{safe_trim:.2}"));
+    if trim_offset.is_finite() && trim_offset > 0.0 {
+        args.extend(["-ss".to_string(), format!("{trim_offset:.6}")]);
     }
+    let duration = if target_dur.is_finite() && target_dur > 0.0 {
+        target_dur.min(86_400.0)
+    } else {
+        3.0
+    };
     args.extend([
         "-f".to_string(),
         "concat".to_string(),
@@ -4884,30 +4908,12 @@ pub fn build_mp4_export_ffmpeg_args_with_privacy(
         "-i".to_string(),
         sanitize_ffmpeg_path_arg(list_file),
         "-t".to_string(),
-        format!("{safe_dur:.2}"),
-        "-fflags".to_string(),
-        "+genpts+igndts".to_string(),
-        "-avoid_negative_ts".to_string(),
-        "make_zero".to_string(),
+        format!("{duration:.6}"),
     ]);
-    if let Some(vf) = build_privacy_drawbox_filter(privacy_mask) {
-        args.extend([
-            "-vf".to_string(),
-            vf,
-            "-c:a".to_string(),
-            "copy".to_string(),
-        ]);
-    } else {
-        args.extend([
-            "-c:v".to_string(),
-            "copy".to_string(),
-            "-c:a".to_string(),
-            "copy".to_string(),
-        ]);
-    }
-    if !include_audio {
-        args.push("-an".to_string());
-    }
+    args
+}
+
+fn append_mp4_export_output(args: &mut Vec<String>, out_file: &Path) {
     args.extend([
         "-f".to_string(),
         "mp4".to_string(),
@@ -4915,7 +4921,6 @@ pub fn build_mp4_export_ffmpeg_args_with_privacy(
         "+faststart".to_string(),
         sanitize_ffmpeg_path_arg(out_file),
     ]);
-    args
 }
 
 /// Returns `true` when `mask` contains a non-empty privacy mask configuration.
@@ -4996,17 +5001,26 @@ pub struct Mp4ExportRequest<'a> {
 }
 
 /// The ordered set of recording paths selected for an export before it enters the worker queue.
-pub struct Mp4ExportSelection(Vec<(String, f64)>);
+pub struct Mp4ExportSelection(Vec<ExportSegment>);
+
+struct ExportSegment {
+    path: String,
+    start: f64,
+    end: f64,
+}
 
 impl Mp4ExportSelection {
     pub fn query(db: &NinjaDatabase, camera: &str, start: f64, end: f64) -> Result<Self> {
-        let mut rows = db.query_recordings(camera, start, end)?;
-        if rows.is_empty() {
-            rows = db.query_recordings(camera, start - 15.0, end + 15.0)?;
-        }
         Ok(Self(
-            rows.into_iter()
-                .map(|row| (row.path, row.start_time))
+            db.query_recordings(camera, start, end)?
+                .into_iter()
+                // The catalog query also includes rows that only touch either end.
+                .filter(|row| row.start_time < end && row.end_time > start)
+                .map(|row| ExportSegment {
+                    path: row.path,
+                    start: row.start_time,
+                    end: row.end_time,
+                })
                 .collect(),
         ))
     }
@@ -5017,8 +5031,8 @@ impl Mp4ExportSelection {
         cold_dir: Option<&Path>,
         camera: &str,
     ) -> bool {
-        self.0.iter().any(|(path, _)| {
-            resolve_export_segment_path(media_dir, cold_dir, camera, path).is_some()
+        self.0.iter().any(|segment| {
+            resolve_export_segment_path(media_dir, cold_dir, camera, &segment.path).is_some()
         })
     }
 }
@@ -5592,7 +5606,7 @@ async fn run_ffmpeg_export_with_progress(
     }
 }
 
-fn build_mp4_export_transcode_fallback_args(
+fn build_mp4_export_transcode_args(
     list_file: &Path,
     trim_offset: f64,
     target_dur: f64,
@@ -5600,40 +5614,7 @@ fn build_mp4_export_transcode_fallback_args(
     privacy_mask: Option<&serde_json::Value>,
     out_file: &Path,
 ) -> Vec<String> {
-    let safe_trim = if trim_offset.is_finite() && trim_offset > 0.0 {
-        trim_offset
-    } else {
-        0.0
-    };
-    let safe_dur = if target_dur.is_finite() && target_dur > 0.0 {
-        target_dur.clamp(0.1, 86_400.0)
-    } else {
-        3.0
-    };
-    let mut args = vec![
-        "-y".to_string(),
-        "-hide_banner".to_string(),
-        "-loglevel".to_string(),
-        "error".to_string(),
-    ];
-    if safe_trim > 0.05 {
-        args.push("-ss".to_string());
-        args.push(format!("{safe_trim:.2}"));
-    }
-    args.extend([
-        "-f".to_string(),
-        "concat".to_string(),
-        "-safe".to_string(),
-        "0".to_string(),
-        "-i".to_string(),
-        sanitize_ffmpeg_path_arg(list_file),
-        "-t".to_string(),
-        format!("{safe_dur:.2}"),
-        "-fflags".to_string(),
-        "+genpts+igndts".to_string(),
-        "-avoid_negative_ts".to_string(),
-        "make_zero".to_string(),
-    ]);
+    let mut args = mp4_export_input_args(list_file, trim_offset, target_dur);
     if let Some(vf) = build_privacy_drawbox_filter(privacy_mask) {
         args.extend(["-vf".to_string(), vf]);
     }
@@ -5657,14 +5638,23 @@ fn build_mp4_export_transcode_fallback_args(
     } else {
         args.push("-an".to_string());
     }
+    // Keep source timestamps across gaps and at fractional-frame cuts.
     args.extend([
-        "-f".to_string(),
-        "mp4".to_string(),
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-        sanitize_ffmpeg_path_arg(out_file),
+        "-fps_mode:v".to_string(),
+        "passthrough".to_string(),
+        "-enc_time_base:v".to_string(),
+        "1:1000000".to_string(),
     ]);
+    append_mp4_export_output(&mut args, out_file);
     args
+}
+
+struct PreparedMp4Export {
+    paths: Vec<PathBuf>,
+    trim_offset: f64,
+    duration: f64,
+    cut: bool,
+    encoded: bool,
 }
 
 // Internal media pipeline helper passing distinct FFmpeg/segment parameters directly
@@ -5764,8 +5754,7 @@ async fn build_mp4_export_inner(
     let tmp_thumb_prep = tmp_thumb_file.clone();
     let cancel_prep = cancelled.clone();
     let cancel_gate_prep = cancel_gate.clone();
-    let (existing_paths, first_seg_start, any_has_moov, any_has_real_codec) =
-        tokio::task::spawn_blocking(move || -> Result<(Vec<PathBuf>, f64, bool, bool)> {
+    let prepared = tokio::task::spawn_blocking(move || -> Result<PreparedMp4Export> {
             if cancel_prep.load(Ordering::SeqCst) {
                 anyhow::bail!("export {exp_id_prep} cancelled");
             }
@@ -5773,24 +5762,30 @@ async fn build_mp4_export_inner(
                 Some(selection) => selection,
                 None => Mp4ExportSelection::query(&db_prep, &cam_prep, start_time, end_time)?,
             };
-            let Some((_, first_seg_start)) = segments.first() else {
+            let Some(first) = segments.first() else {
                 anyhow::bail!(
                     "no recording segments found for {cam_prep} in [{start_time}, {end_time}]"
                 );
             };
-            let first_seg_start = *first_seg_start;
+            let trim_offset = (start_time - first.start).max(0.0);
+            let duration = (end_time - start_time.max(first.start)).min(86_400.0);
+            if duration < 0.000001 {
+                anyhow::bail!("export {exp_id_prep} has no positive clip duration");
+            }
 
             std::fs::create_dir_all(&exports_dir_prep)?;
             std::fs::create_dir_all(&clips_dir_prep)?;
 
             let mut list_content = String::new();
             let mut existing_paths = Vec::with_capacity(segments.len());
-            for (path, segment_start) in segments {
+            let mut cut = trim_offset > 0.0;
+            for (index, segment) in segments.iter().enumerate() {
+                let segment_start = segment.start;
                 let Some(seg_canon) = resolve_export_segment_path(
                     &media_dir_prep,
                     cold_dir_prep.as_deref(),
                     &cam_prep,
-                    &path,
+                    &segment.path,
                 ) else {
                     anyhow::bail!(
                         "recording segment at {segment_start} is unavailable for export {exp_id_prep} on camera {cam_prep}"
@@ -5801,7 +5796,21 @@ async fn build_mp4_export_inner(
                         "invalid concat path for recording segment at {segment_start} in export {exp_id_prep}"
                     );
                 };
+                // A duration for every entry makes the concat input seekable. Use the
+                // next catalog start to keep later content aligned to its wall-clock
+                // offset, even across an unrecorded interval.
+                let span = segments.get(index + 1).map_or(segment.end, |next| next.start)
+                    - segment_start;
+                if !span.is_finite() || span < 0.000001 {
+                    anyhow::bail!("invalid recording timeline for export {exp_id_prep}");
+                }
                 list_content.push_str(&line);
+                use std::fmt::Write as _;
+                writeln!(list_content, "duration {span:.6}")?;
+                cut = cut
+                    || segment.end > end_time
+                    || probe_mp4_duration_fast(&seg_canon)
+                        .is_some_and(|actual| actual > end_time - segment_start);
                 existing_paths.push(seg_canon);
             }
 
@@ -5830,12 +5839,13 @@ async fn build_mp4_export_inner(
                 let _ = std::fs::remove_file(&tmp_out_prep);
                 let _ = std::fs::remove_file(&tmp_thumb_prep);
             }
-            Ok((
-                existing_paths,
-                first_seg_start,
-                any_has_moov,
-                any_has_real_codec,
-            ))
+            Ok(PreparedMp4Export {
+                encoded: any_has_real_codec || (any_has_moov && existing_paths.len() > 1),
+                paths: existing_paths,
+                trim_offset,
+                duration,
+                cut,
+            })
         })
         .await
         .context("export preparation task panicked")??;
@@ -5844,35 +5854,37 @@ async fn build_mp4_export_inner(
         cb(0.02);
     }
 
-    let trim_offset = (start_time - first_seg_start).max(0.0);
-    let target_dur = (end_time - start_time).clamp(0.5, 86_400.0);
-
-    let ffmpeg_bin = resolve_ffmpeg_bin();
-    let ffmpeg_args = build_mp4_export_ffmpeg_args_with_privacy(
-        &list_file,
+    let PreparedMp4Export {
+        paths: existing_paths,
         trim_offset,
-        target_dur,
-        include_audio,
-        privacy_mask,
-        &tmp_out_file,
-    );
-    let mut ff_ok = run_ffmpeg_export_with_progress(
-        &ffmpeg_bin,
-        &ffmpeg_args,
-        &tmp_out_file,
-        target_dur,
-        &cancelled,
-        on_progress.as_ref(),
-    )
-    .await;
-
+        duration: target_dur,
+        cut,
+        encoded,
+    } = prepared;
     let mask_configured = privacy_mask_is_configured(privacy_mask);
-    let is_real_encoded_export = any_has_real_codec || (any_has_moov && existing_paths.len() > 1);
-    // If lossless stream-copy failed on real recorded MP4s (e.g. G.711 audio in MP4 or
-    // resolution/SPS/PPS switch across segments in a long export), retry once with libx264+aac.
-    if !ff_ok && !cancelled.load(Ordering::SeqCst) && is_real_encoded_export && !mask_configured {
+    let transcode = cut || mask_configured;
+    let ffmpeg_bin = resolve_ffmpeg_bin();
+    let mut ff_ok = false;
+    if !transcode {
+        let args =
+            build_mp4_export_ffmpeg_args(&list_file, 0.0, target_dur, include_audio, &tmp_out_file);
+        ff_ok = run_ffmpeg_export_with_progress(
+            &ffmpeg_bin,
+            &args,
+            &tmp_out_file,
+            target_dur,
+            &cancelled,
+            on_progress.as_ref(),
+        )
+        .await;
+    }
+
+    // A stream-copy cut cannot discard pre-roll or reordered frames reliably.
+    // A failed whole-segment remux can still be recovered by decoding once.
+    let transcoded = !ff_ok && !cancelled.load(Ordering::SeqCst) && (transcode || encoded);
+    if transcoded {
         let _ = std::fs::remove_file(&tmp_out_file);
-        let fallback_args = build_mp4_export_transcode_fallback_args(
+        let args = build_mp4_export_transcode_args(
             &list_file,
             trim_offset,
             target_dur,
@@ -5882,7 +5894,7 @@ async fn build_mp4_export_inner(
         );
         ff_ok = run_ffmpeg_export_with_progress(
             &ffmpeg_bin,
-            &fallback_args,
+            &args,
             &tmp_out_file,
             target_dur,
             &cancelled,
@@ -5905,7 +5917,8 @@ async fn build_mp4_export_inner(
         }
         let valid_tmp = ff_ok
             && std::fs::symlink_metadata(&tmp_out_v)
-                .is_ok_and(|m| m.file_type().is_file() && m.len() >= 1024);
+                .is_ok_and(|m| m.file_type().is_file() && m.len() >= 1024)
+            && (!transcoded || mp4_file_has_real_video_codec(&tmp_out_v));
         if !valid_tmp {
             let _ = std::fs::remove_file(&tmp_out_v);
             if mask_configured {
@@ -5918,7 +5931,7 @@ async fn build_mp4_export_inner(
                     "failed to strip audio track for export {exp_id_v} on camera {cam_v}"
                 );
             }
-            if is_real_encoded_export || existing_paths.len() > 1 {
+            if cut || encoded || existing_paths.len() > 1 {
                 anyhow::bail!(
                     "failed to remux {} recording segment(s) for export {exp_id_v} on camera {cam_v}",
                     existing_paths.len()
@@ -6738,7 +6751,7 @@ mod tests {
         );
         assert!(args_masked.iter().any(|a| a == "-vf"));
         assert!(args_masked.iter().any(|a| a.starts_with("drawbox=")));
-        assert!(!args_masked.iter().any(|a| a == "-c:v"));
+        assert!(args_masked.windows(2).any(|w| w == ["-c:v", "libx264"]));
 
         let args_empty = build_mp4_export_ffmpeg_args_with_privacy(
             list_path,

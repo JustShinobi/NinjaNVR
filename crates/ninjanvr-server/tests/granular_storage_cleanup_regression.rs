@@ -2247,6 +2247,256 @@ mod export_cleanup {
         fixture.assert_not_published(id);
     }
 
+    fn write_numbered_segment(path: &Path, first_frame: u8, frequency: u16, audio_codec: &str) {
+        let filter = format!(
+            "nullsrc=s=96x64:r=10,geq=lum='if(bitand(N+{first_frame},pow(2,floor(X/12))),224,32)':cb=128:cr=128"
+        );
+        let tone = format!("sine=frequency={frequency}:sample_rate=48000");
+        let output = std::process::Command::new(resolve_ffmpeg_bin())
+            .args(["-y", "-v", "error", "-nostdin", "-filter_threads", "1"])
+            .args(["-f", "lavfi", "-i", &filter, "-f", "lavfi", "-i", &tone])
+            .args([
+                "-t",
+                "10",
+                "-c:v",
+                "libx264",
+                "-threads:v",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .args(["-g", "40", "-bf", "2", "-sc_threshold", "0"])
+            .args(["-c:a", audio_codec, "-f", "mov"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn read_numbered_frames(path: &Path) -> Vec<u8> {
+        let decoded = std::process::Command::new(resolve_ffmpeg_bin())
+            .args(["-v", "error", "-xerror", "-nostdin", "-i"])
+            .arg(path)
+            .args([
+                "-an",
+                "-fps_mode",
+                "passthrough",
+                "-pix_fmt",
+                "gray",
+                "-threads:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let (frames, remainder) = decoded.stdout.as_chunks::<{ 96 * 64 }>();
+        assert!(remainder.is_empty());
+        frames
+            .iter()
+            .map(|frame| {
+                (0..8).fold(0, |number, bit| {
+                    number | (u8::from(frame[32 * 96 + 6 + bit * 12] > 128) << bit)
+                })
+            })
+            .collect()
+    }
+
+    async fn post_export_range(
+        fixture: &Fixture,
+        start: f64,
+        end: f64,
+        include_audio: bool,
+    ) -> (StatusCode, Value) {
+        let state = &fixture.state;
+        let cookie = mint_cookie(&state.jwt_secret, "synthetic_admin", "admin", Some(CAMERA));
+        let response = build_router_with_auth(state.clone(), true)
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/export/{CAMERA}/start/{}/end/{}",
+                        START + start,
+                        START + end
+                    ))
+                    .header(header::COOKIE, cookie)
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"include_audio":include_audio}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        (status, body)
+    }
+
+    async fn export_range(fixture: &Fixture, start: f64, end: f64, include_audio: bool) -> PathBuf {
+        let (status, body) = post_export_range(fixture, start, end, include_audio).await;
+        assert_eq!(status, StatusCode::OK, "range {start}..{end}: {body}");
+        fixture.video(body["export_id"].as_str().unwrap())
+    }
+
+    fn audio_tones(path: &Path, seconds: usize) {
+        let decoded = std::process::Command::new(resolve_ffmpeg_bin())
+            .args(["-v", "error", "-xerror", "-nostdin", "-i"])
+            .arg(path)
+            .args([
+                "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let (samples, remainder) = decoded.stdout.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let samples: Vec<_> = samples.iter().copied().map(i16::from_le_bytes).collect();
+        assert!(
+            samples.len().abs_diff(seconds * 48_000) <= 1024,
+            "{} decoded samples for {seconds} seconds",
+            samples.len()
+        );
+        for (second, expected) in [(1, 400usize), (seconds - 2, 800usize)] {
+            let crossings = samples[second * 48_000..(second + 1) * 48_000]
+                .windows(2)
+                .filter(|w| w[0] <= 0 && w[1] > 0)
+                .count();
+            assert!(
+                crossings.abs_diff(expected) <= 2,
+                "{crossings} crossings at {second}s"
+            );
+        }
+    }
+
+    fn video_packet_hashes(path: &Path) -> Vec<String> {
+        let output = std::process::Command::new(resolve_ffmpeg_bin())
+            .args(["-v", "error", "-xerror", "-nostdin", "-i"])
+            .arg(path)
+            .args(["-map", "0:v:0", "-c", "copy", "-f", "framehash", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.rsplit_once(',').unwrap().1.trim().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn export_range_decodes_the_requested_frames_in_order() {
+        let fixture = Fixture::new().await;
+        write_numbered_segment(&fixture.first, 0, 400, "aac");
+        write_numbered_segment(&fixture.second, 100, 800, "aac");
+
+        let path = export_range(&fixture, 2.0, 18.0, true).await;
+        assert_eq!(read_numbered_frames(&path), (20..180).collect::<Vec<_>>());
+        audio_tones(&path, 16);
+
+        for (start, end, frames) in [
+            (2.05, 17.95, 21..180),
+            (10.025, 10.345, 101..104),
+            (0.0, 0.04, 0..1),
+        ] {
+            let path = export_range(&fixture, start, end, false).await;
+            assert_eq!(
+                read_numbered_frames(&path),
+                frames.collect::<Vec<_>>(),
+                "{start}..{end}"
+            );
+            assert!(!ninjanvr_media::mp4_file_has_audio_track(&path));
+        }
+
+        // A row touching the edge is outside the half-open range. Its missing
+        // file must not invalidate an export of the other segment.
+        let path = export_range(&fixture, 0.0, 20.0, false).await;
+        assert_eq!(read_numbered_frames(&path), (0..200).collect::<Vec<_>>());
+        let remuxed = video_packet_hashes(&path);
+        let original = video_packet_hashes(&fixture.first)
+            .into_iter()
+            .chain(video_packet_hashes(&fixture.second))
+            .collect::<Vec<_>>();
+        assert_eq!(remuxed.len(), original.len());
+        for (index, (actual, expected)) in remuxed.iter().zip(&original).enumerate() {
+            // The concat input can insert parameter sets at keyframes.
+            if (index % 100) % 40 != 0 {
+                assert_eq!(actual, expected, "packet {index} was transcoded");
+            }
+        }
+
+        std::fs::remove_file(&fixture.second).unwrap();
+        let left = export_range(&fixture, 0.0, 10.0, false).await;
+        assert_eq!(read_numbered_frames(&left), (0..100).collect::<Vec<_>>());
+        write_numbered_segment(&fixture.second, 100, 800, "aac");
+        std::fs::remove_file(&fixture.first).unwrap();
+        let right = export_range(&fixture, 10.0, 20.0, false).await;
+        assert_eq!(read_numbered_frames(&right), (100..200).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn export_transcode_fallback_keeps_both_sources_and_audio() {
+        let fixture = Fixture::new().await;
+        // G.711 A-law is readable in MOV but cannot be stream-copied to MP4.
+        write_numbered_segment(&fixture.first, 0, 400, "pcm_alaw");
+        write_numbered_segment(&fixture.second, 100, 800, "pcm_alaw");
+        let path = export_range(&fixture, 0.0, 20.0, true).await;
+        assert_eq!(read_numbered_frames(&path), (0..200).collect::<Vec<_>>());
+        audio_tones(&path, 20);
+    }
+
+    #[tokio::test]
+    async fn export_range_keeps_later_content_aligned_across_unrecorded_time() {
+        let fixture = Fixture::new().await;
+        write_numbered_segment(&fixture.first, 0, 400, "aac");
+        write_numbered_segment(&fixture.second, 100, 800, "aac");
+        let db = &fixture.state.db;
+        let mut second = db
+            .query_recordings(CAMERA, START + 11.0, START + 20.0)
+            .unwrap()
+            .remove(0);
+        assert!(
+            db.delete_recording_if_path_matches(&second.id, &second.path)
+                .unwrap()
+        );
+        second.start_time += 2.0;
+        second.end_time += 2.0;
+        db.insert_recording(&second).unwrap();
+
+        let path = export_range(&fixture, 2.0, 18.0, false).await;
+        assert_eq!(
+            read_numbered_frames(&path),
+            (20..100).chain(100..160).collect::<Vec<_>>()
+        );
+
+        let (status, body) = post_export_range(&fixture, 10.2, 11.8, false).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = post_export_range(&fixture, 0.025, 0.045, true).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
     #[tokio::test]
     async fn export_fails_when_a_selected_row_has_no_file() {
         let fixture = Fixture::new().await;
