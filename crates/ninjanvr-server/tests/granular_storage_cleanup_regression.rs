@@ -2491,41 +2491,35 @@ mod export_cleanup {
     }
 
     fn decoded_timestamps(path: &Path) -> [Vec<f64>; 2] {
-        let output = std::process::Command::new(resolve_ffmpeg_bin())
-            .args(["-v", "info", "-xerror", "-nostdin", "-copyts", "-i"])
-            .arg(path)
+        let output = std::process::Command::new("ffprobe")
             .args([
-                "-vf",
-                "showinfo",
-                "-af",
-                "ashowinfo",
-                "-vsync",
-                "0",
-                "-f",
-                "null",
-                "-",
+                "-v",
+                "error",
+                "-threads",
+                "1",
+                "-show_frames",
+                "-show_entries",
+                "frame=media_type,pts_time",
+                "-of",
+                "json",
             ])
+            .arg(path)
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success() && output.stderr.is_empty(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let frames: Value = serde_json::from_slice(&output.stdout).unwrap();
         let mut tracks = [Vec::new(), Vec::new()];
-        for line in String::from_utf8_lossy(&output.stderr).lines() {
-            let Some((_, timestamp)) = line.split_once("pts_time:") else {
-                continue;
+        for frame in frames["frames"].as_array().unwrap() {
+            let track = match frame["media_type"].as_str() {
+                Some("video") => 0,
+                Some("audio") => 1,
+                _ => continue,
             };
-            let track = usize::from(line.contains("Parsed_ashowinfo"));
-            tracks[track].push(
-                timestamp
-                    .split_whitespace()
-                    .next()
-                    .unwrap()
-                    .parse()
-                    .unwrap(),
-            );
+            tracks[track].push(frame["pts_time"].as_str().unwrap().parse().unwrap());
         }
         tracks
     }

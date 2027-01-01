@@ -380,41 +380,27 @@ impl Drop for TempPathGuard {
     }
 }
 
-fn parse_duration_box(body: &[u8]) -> Option<f64> {
-    if body.is_empty() {
-        return None;
-    }
-    let ver = body[0];
-    let secs = if ver == 1 && body.len() >= 32 {
-        let ts = u32::from_be_bytes([body[20], body[21], body[22], body[23]]);
-        let dur = u64::from_be_bytes([
-            body[24], body[25], body[26], body[27], body[28], body[29], body[30], body[31],
-        ]);
-        if ts > 0 {
-            Some(dur as f64 / ts as f64)
-        } else {
-            None
-        }
-    } else if ver == 0 && body.len() >= 20 {
-        let ts = u32::from_be_bytes([body[12], body[13], body[14], body[15]]);
-        let dur = u32::from_be_bytes([body[16], body[17], body[18], body[19]]);
-        if ts > 0 {
-            Some(dur as f64 / ts as f64)
-        } else {
-            None
-        }
-    } else {
-        None
-    }?;
-    if secs.is_finite() && secs > 0.0 && secs <= 300.0 {
-        Some(secs)
-    } else {
-        None
+fn parse_duration_box(body: &[u8]) -> Option<(u32, u64)> {
+    match body.first()? {
+        0 => Some((
+            u32::from_be_bytes(body.get(12..16)?.try_into().ok()?),
+            u32::from_be_bytes(body.get(16..20)?.try_into().ok()?).into(),
+        )),
+        1 => Some((
+            u32::from_be_bytes(body.get(20..24)?.try_into().ok()?),
+            u64::from_be_bytes(body.get(24..32)?.try_into().ok()?),
+        )),
+        _ => None,
     }
 }
 
-/// Reads the exact video track duration in seconds from an MP4 file's `vide` `mdhd` box
-/// (falling back to `mvhd` if no `vide` track is present) in pure Rust without spawning `ffprobe`.
+fn duration_seconds(timescale: u32, ticks: u64) -> Option<f64> {
+    let seconds = ticks as f64 / f64::from(timescale);
+    (seconds > 0.0 && seconds <= 300.0).then_some(seconds)
+}
+
+/// Reads the video duration from an MP4's media header and simple edit list in pure Rust.
+/// Files without a video track fall back to the movie header.
 pub fn probe_mp4_duration_fast(path: &Path) -> Option<f64> {
     match probe_segment_duration(path).ok()? {
         DurationProbe::Known(duration) => Some(duration),
@@ -470,14 +456,18 @@ fn probe_segment_duration(path: &Path) -> std::io::Result<DurationProbe> {
             let payload_len = (box_size - hdr_len) as usize;
             let mut moov = vec![0u8; payload_len];
             file.read_exact(&mut moov)?;
-            let mut fallback_mvhd = None;
             let mut saw_vide_trak = false;
             let (moov_boxes, _) = iter_mp4_boxes(&moov);
+            let movie_header = moov_boxes
+                .iter()
+                .rfind(|b| &b.box_type == b"mvhd")
+                .and_then(|b| parse_duration_box(b.payload));
             for b in moov_boxes {
-                if &b.box_type == b"mvhd" {
-                    fallback_mvhd = parse_duration_box(b.payload);
-                } else if &b.box_type == b"trak" {
-                    if let Some(vide_dur) = extract_vide_mdhd_duration(b.payload) {
+                if &b.box_type == b"trak" {
+                    if let Some(vide_dur) = extract_video_duration(
+                        b.payload,
+                        movie_header.map(|(timescale, _)| timescale),
+                    ) {
                         return Ok(DurationProbe::Known(vide_dur));
                     }
                     if trak_has_vide_handler(b.payload) {
@@ -485,10 +475,13 @@ fn probe_segment_duration(path: &Path) -> std::io::Result<DurationProbe> {
                     }
                 }
             }
-            return Ok(match fallback_mvhd {
-                Some(duration) if !saw_vide_trak => DurationProbe::Known(duration),
-                _ => DurationProbe::Unknown,
-            });
+            return Ok(
+                match movie_header.and_then(|(timescale, ticks)| duration_seconds(timescale, ticks))
+                {
+                    Some(duration) if !saw_vide_trak => DurationProbe::Known(duration),
+                    _ => DurationProbe::Unknown,
+                },
+            );
         }
         pos = next_pos;
     }
@@ -528,16 +521,17 @@ fn trak_has_vide_handler(trak_body: &[u8]) -> bool {
     false
 }
 
-fn extract_vide_mdhd_duration(trak_body: &[u8]) -> Option<f64> {
+fn extract_video_duration(trak_body: &[u8], movie_timescale: Option<u32>) -> Option<f64> {
     let (trak_boxes, _) = iter_mp4_boxes(trak_body);
-    for tb in trak_boxes {
+    for tb in &trak_boxes {
         if &tb.box_type == b"mdia" {
             let mut mdhd_dur = None;
             let mut is_vide = false;
             let (mdia_boxes, _) = iter_mp4_boxes(tb.payload);
             for db in mdia_boxes {
                 if &db.box_type == b"mdhd" {
-                    mdhd_dur = parse_duration_box(db.payload);
+                    mdhd_dur = parse_duration_box(db.payload)
+                        .and_then(|(timescale, ticks)| duration_seconds(timescale, ticks));
                 } else if &db.box_type == b"hdlr"
                     && db.payload.len() >= 12
                     && &db.payload[8..12] == b"vide"
@@ -545,12 +539,41 @@ fn extract_vide_mdhd_duration(trak_body: &[u8]) -> Option<f64> {
                     is_vide = true;
                 }
             }
-            if is_vide && mdhd_dur.is_some() {
-                return mdhd_dur;
+            if let (true, Some(media_duration)) = (is_vide, mdhd_dur) {
+                let edited_duration = movie_timescale.and_then(|timescale| {
+                    let edits = trak_boxes.iter().find(|b| &b.box_type == b"edts")?;
+                    let (boxes, _) = iter_mp4_boxes(edits.payload);
+                    let list = boxes.iter().find(|b| &b.box_type == b"elst")?;
+                    duration_seconds(timescale, single_media_edit_duration(list.payload)?)
+                });
+                return Some(
+                    edited_duration
+                        .filter(|&d| d <= media_duration)
+                        .unwrap_or(media_duration),
+                );
             }
         }
     }
     None
+}
+
+// FFmpeg may include trailing decode padding in mdhd. A single edit at normal
+// speed gives the video presentation duration, in the movie's time scale.
+fn single_media_edit_duration(body: &[u8]) -> Option<u64> {
+    let (duration, media_time, rate) = match (body.get(..8)?, body.len()) {
+        ([0, 0, 0, 0, 0, 0, 0, 1], 20) => (
+            u32::from_be_bytes(body[8..12].try_into().ok()?).into(),
+            i64::from(i32::from_be_bytes(body[12..16].try_into().ok()?)),
+            &body[16..20],
+        ),
+        ([1, 0, 0, 0, 0, 0, 0, 1], 28) => (
+            u64::from_be_bytes(body[8..16].try_into().ok()?),
+            i64::from_be_bytes(body[16..24].try_into().ok()?),
+            &body[24..28],
+        ),
+        _ => return None,
+    };
+    (media_time >= 0 && rate == [0, 1, 0, 0]).then_some(duration)
 }
 
 /// Computes the RMS level in dBFS (`-89` to `-1` for active audio, `0` for silence/empty)
@@ -6550,7 +6573,7 @@ mod tests {
     }
 
     #[test]
-    fn mp4_duration_fast_and_extract_vide_mdhd_parse_v0_v1_mvhd_and_reject_invalid() {
+    fn mp4_duration_fast_reads_video_headers_and_simple_edits() {
         fn make_box(btype: &[u8; 4], body: &[u8]) -> Vec<u8> {
             let sz = (8 + body.len()) as u32;
             let mut out = Vec::with_capacity(sz as usize);
@@ -6608,15 +6631,15 @@ mod tests {
             out
         }
 
-        // 1. Direct extract_vide_mdhd_duration checks for v0 (10.0s) and v1 (15.0s)
+        // 1. Direct track duration checks for v0 (10.0s) and v1 (15.0s)
         let trak_v0 = make_trak(&make_mdhd_v0(90_000, 900_000), b"vide");
-        assert_eq!(extract_vide_mdhd_duration(&trak_v0[8..]), Some(10.0));
+        assert_eq!(extract_video_duration(&trak_v0[8..], None), Some(10.0));
 
         let trak_v1 = make_trak(&make_mdhd_v1(48_000, 720_000), b"vide");
-        assert_eq!(extract_vide_mdhd_duration(&trak_v1[8..]), Some(15.0));
+        assert_eq!(extract_video_duration(&trak_v1[8..], None), Some(15.0));
 
         let trak_soun = make_trak(&make_mdhd_v0(48_000, 480_000), b"soun");
-        assert_eq!(extract_vide_mdhd_duration(&trak_soun[8..]), None);
+        assert_eq!(extract_video_duration(&trak_soun[8..], None), None);
 
         // 2. File-level probe_mp4_duration_fast checks
         let tmp_dir = std::env::temp_dir().join(format!("ninjanvr-dur-probe-{}", random_suffix()));
@@ -6635,6 +6658,31 @@ mod tests {
         v1_moov.extend_from_slice(&trak_v1);
         std::fs::write(&v1_path, wrap_mp4(&v1_moov)).unwrap();
         assert_eq!(probe_mp4_duration_fast(&v1_path), Some(15.0));
+
+        let trimmed_path = tmp_dir.join("edited.mp4");
+        let padded_track = make_trak(&make_mdhd_v0(10_240, 103_424), b"vide");
+        let mut edit_v0 = [0, 0, 0, 0, 0, 0, 0, 1].to_vec();
+        edit_v0.extend_from_slice(&10_000u32.to_be_bytes());
+        edit_v0.extend_from_slice(&2_048i32.to_be_bytes());
+        edit_v0.extend_from_slice(&[0, 1, 0, 0]);
+        let mut edit_v1 = [1, 0, 0, 0, 0, 0, 0, 1].to_vec();
+        edit_v1.extend_from_slice(&10_000u64.to_be_bytes());
+        edit_v1.extend_from_slice(&2_048i64.to_be_bytes());
+        edit_v1.extend_from_slice(&[0, 1, 0, 0]);
+        let mut incomplete_list = edit_v0.clone();
+        incomplete_list[7] = 2;
+        for (edit, expected_duration) in [(edit_v0, 10.0), (edit_v1, 10.0), (incomplete_list, 10.1)]
+        {
+            let mut track = padded_track[8..].to_vec();
+            track.extend(make_box(b"edts", &make_box(b"elst", &edit)));
+            let mut movie = make_mvhd_v0(1000, 10_000);
+            movie.extend(make_box(b"trak", &track));
+            std::fs::write(&trimmed_path, wrap_mp4(&movie)).unwrap();
+            assert_eq!(
+                probe_mp4_duration_fast(&trimmed_path),
+                Some(expected_duration)
+            );
+        }
 
         // Fallback mvhd-only buffer when vide mdhd is absent
         let mvhd_only_path = tmp_dir.join("mvhd_only.mp4");

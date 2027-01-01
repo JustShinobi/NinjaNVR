@@ -65,10 +65,11 @@ jobs:
           bun run --cwd web test
           bun run --cwd web build
 
-      - name: Install Linux desktop system headers for Tauri workspace check
+      - name: Install Linux dependencies for Tauri and media tests
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            ffmpeg \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev
@@ -86,6 +87,12 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Verify FFmpeg and FFprobe for media tests
+        run: |
+          type ffmpeg ffprobe
+          ffmpeg -version
+          ffprobe -version
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --locked
